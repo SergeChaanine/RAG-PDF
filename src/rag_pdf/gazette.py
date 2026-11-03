@@ -496,7 +496,7 @@ class GazetteIndex:
                 text = hit.text  # Keep the matched passage, not the start of a long page.
             if used + len(text) > 18000:
                 continue
-            selected.append(replace(hit, text=text))
+            selected.append(replace(hit, text=text, matched_text=hit.text))
             seen.add(hit.document_id)
             used += len(text)
             if len(selected) == top_k:
@@ -549,6 +549,9 @@ class GazetteChat:
         text = self.language_model.answer(
             standalone, sources, original_question=question, visualization="off"
         )
+        count = getattr(self.language_model, "last_source_count", None)
+        if isinstance(count, int):
+            sources = sources[:count]
         if text.strip() in {GAZETTE_NOT_FOUND, GAZETTE_NOT_FOUND_AR}:
             return Answer(text, standalone)
         return Answer(text, standalone, sources)

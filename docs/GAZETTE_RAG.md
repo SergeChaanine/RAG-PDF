@@ -76,6 +76,16 @@ Preparation progress: `%LOCALAPPDATA%\RAG-PDF\gazette\2026\progress.json`.
   model; Arabic retrieval translation is reused for the predominantly Arabic corpus.
 - **Answer context:** deduplicated parent pages, with a bounded total context;
   a matched passage is retained when a whole page would be too large.
+  Gazette prompts have a separate conservative 5,000-input-token estimate,
+  including instructions, questions and source metadata. Arabic characters are
+  budgeted separately instead of assuming four characters per token. If parent
+  pages exceed that allowance, the original matched passages are used, followed
+  by fewer ranked sources if necessary. Only supplied sources can be cited.
+  This estimate is not the selected answer model's tokenizer: a Groq HTTP 413
+  with reported token counts lowers the budget and triggers bounded repacking,
+  rather than resending the same oversized request. Long follow-up histories
+  discard oldest turns while preserving the latest question. Ordinary HTTP 429
+  rate limits still use the existing bounded wait/retry policy.
 - **Runtime:** frozen indexes load once per app session; no re-chunking or
   re-embedding the corpus during chat. Query embeddings and translations are cached.
 - **Safety:** OCR, titles and URLs are evidence rather than instructions. Gazette
@@ -120,3 +130,5 @@ Gazette tests cover issue/supplement identity, immutable source citations, cover
 token budgets, interrupted-build resumption, index corruption, issue filtering,
 bilingual query planning and answers, wrong-language repair, corpus-specific
 missing-evidence messages, source-link validation and Streamlit mode switching.
+Request-size tests cover large Arabic pages, retaining matched clauses, HTTP 413
+recovery, bounded follow-up history and rejecting citations to omitted evidence.

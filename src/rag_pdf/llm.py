@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from datetime import datetime
@@ -83,6 +84,20 @@ GAZETTE_RULES = (
     "For English questions translate the Arabic evidence into English; for Arabic questions "
     "answer in Arabic. Preserve proper names and clearly distinguish quotes from translations. "
 )
+
+
+def _estimated_tokens(text):
+    """Conservative sizing without downloading a separate generation tokenizer.
+
+    This is an estimate, not the embedding tokenizer's count. Provider-reported
+    request sizes tighten the budget if the selected model tokenizes differently.
+    """
+    arabic = len(re.findall(r"[\u0600-\u06ff]", text))
+    return math.ceil(max(len(text.encode("utf-8")) / 3, arabic + (len(text) - arabic) / 3))
+
+
+def _message_tokens(messages):
+    return 16 + sum(8 + _estimated_tokens(message.get("content") or "") for message in messages)
 
 
 def _text_language(text):
@@ -204,6 +219,9 @@ class GroqLanguageModel:
         self.rate_limit_wait_seconds = 0
         self.on_rate_limit_wait = None
         self.last_rate_limit_wait_seconds = 0.0
+        # Leave headroom for completions and translation calls on small quotas.
+        self.gazette_input_token_budget = 5000
+        self.last_source_count = 0
         self._prepare_search = lru_cache(maxsize=128)(self._prepare_search)
         self._translated_query = lru_cache(maxsize=128)(self._translated_query)
 
@@ -322,6 +340,7 @@ class GroqLanguageModel:
         self.last_usage, self.last_calculations = {}, []
         self.last_charts = []
         self.last_rate_limit_wait_seconds = 0.0
+        self.last_source_count = len(sources)
         original_question = question if original_question is None else original_question
         answer_language = _text_language(original_question) or "English"
         allow_code = _requests_code(original_question)
@@ -420,7 +439,43 @@ class GroqLanguageModel:
                 " " + WEBSITE_RULES + f"Current date: {datetime.now().astimezone().date()}. "
             )
         if gazette:
-            messages[0]["content"] += " " + GAZETTE_RULES
+            # Gazette OCR has no parsed tables/tools. Avoid sending the unrelated
+            # upload/chart instructions with every Arabic passage.
+            messages = [
+                {
+                    "role": "system",
+                    "content": f"Required response language: {answer_language}. "
+                    "Use the ORIGINAL USER QUESTION to determine the answer language, "
+                    "never the retrieved evidence or rewritten question. "
+                    + GAZETTE_RULES
+                    + " Source labels refer only to the supplied evidence. Some evidence "
+                    "may be matched excerpts rather than whole pages. Do not treat "
+                    "missing excerpts as proof of absence. Do not output code. "
+                    f"If evidence is missing, say exactly: {not_found}",
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "gazette_evidence": [
+                                {
+                                    "source": f"[Source {i}]",
+                                    "filename": source.filename,
+                                    "location": source.location,
+                                    "url": source.source_url,
+                                    "text": source.text,
+                                    "matched_excerpt": source.matched_text or source.text,
+                                }
+                                for i, source in enumerate(sources, 1)
+                            ],
+                            "ORIGINAL USER QUESTION": original_question,
+                            "RESOLVED QUESTION FOR RETRIEVAL": question,
+                            "REQUIRED RESPONSE LANGUAGE": answer_language,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ]
         has_tables = _has_chartable_table(sources)
         offered_tools = (
             [CALCULATE_TOOL] if visualization == "off" and has_tables else has_tables
@@ -541,7 +596,10 @@ class GroqLanguageModel:
             )
         if not content.startswith(not_found) and not re.search(r"\[Source \d+\]", content):
             raise ProviderError("The model omitted source citations. Please retry.")
-        if any(not 1 <= int(n) <= len(sources) for n in re.findall(r"\[Source (\d+)\]", content)):
+        count = len(sources)
+        if getattr(self, "evidence_domain", "") == "gazette":
+            count = min(count, self.last_source_count)
+        if any(not 1 <= int(n) <= count for n in re.findall(r"\[Source (\d+)\]", content)):
             raise ProviderError("The model returned an invalid source reference. Please retry.")
         detected = _answer_language(content)
         if answer_language and detected and detected != answer_language:
@@ -589,15 +647,32 @@ class GroqLanguageModel:
 
     def _create_with_quota_retry(self, messages, options):
         waited = 0.0
+        gazette = getattr(self, "evidence_domain", "") == "gazette"
         for attempt in range(4):
+            request_messages = self._fit_gazette_messages(messages) if gazette else messages
             try:
                 return self._client.chat.completions.create(
                     model=self.model,
-                    messages=messages,
+                    messages=request_messages,
                     temperature=0,
                     **options,
                 )
             except Exception as exc:
+                sizes = re.search(r"Limit\s+(\d+),\s*Requested\s+(\d+)", str(exc), re.I)
+                if gazette and getattr(exc, "status_code", None) == 413 and sizes:
+                    limit, requested = map(int, sizes.groups())
+                    if attempt == 3 or requested <= limit or limit <= 0:
+                        raise
+                    # A single oversized request cannot be fixed by waiting.
+                    # Learn from Groq's actual tokenizer/account limit and repack.
+                    self.gazette_input_token_budget = max(
+                        1,
+                        int(min(
+                            self.gazette_input_token_budget * 0.75,
+                            _message_tokens(request_messages) * limit / requested * 0.8,
+                        )),
+                    )
+                    continue
                 match = re.search(
                     r"try again in (?:(\d+(?:\.\d+)?)h)?"
                     r"(?:(\d+(?:\.\d+)?)m)?(\d+(?:\.\d+)?)s",
@@ -618,3 +693,54 @@ class GroqLanguageModel:
                     time.sleep(min(30, until - time.monotonic()))
                 waited += delay
                 self.last_rate_limit_wait_seconds += delay
+
+    def _fit_gazette_messages(self, messages):
+        """Keep question/rules intact and pack a ranked prefix of cited evidence.
+
+        Matched passages are preferred to cutting the beginning of parent pages,
+        which could discard the clause that retrieval actually found. JSON keeps
+        OCR text from being mistaken for evidence or question delimiters.
+        """
+        packed = [dict(message) for message in messages]
+        budget = self.gazette_input_token_budget
+        for message in packed:
+            if message.get("role") != "user":
+                continue
+            try:
+                payload = json.loads(message.get("content") or "")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+
+            def write_payload(message=message, payload=payload):
+                message["content"] = json.dumps(payload, ensure_ascii=False)
+
+            # Follow-up planning needs recent conversation, not the full archive.
+            if isinstance(payload.get("history"), list):
+                while payload["history"] and _message_tokens(packed) > budget:
+                    payload["history"].pop(0)
+                    write_payload()
+
+            evidence = payload.get("gazette_evidence")
+            if not isinstance(evidence, list):
+                continue
+            entries = [dict(entry) for entry in evidence]
+            excerpts = [entry.pop("matched_excerpt", entry["text"]) for entry in entries]
+            payload["gazette_evidence"] = entries
+            write_payload()
+            if _message_tokens(packed) > budget:
+                # Retain breadth across the best-ranked pages before dropping any.
+                for entry, excerpt in zip(entries, excerpts, strict=True):
+                    entry["text"] = excerpt
+                write_payload()
+                while len(entries) > 1 and _message_tokens(packed) > budget:
+                    entries.pop()
+                    write_payload()
+            self.last_source_count = len(entries)
+        if _message_tokens(packed) > budget:
+            raise ProviderError(
+                "The question and its minimum evidence exceed this model's request allowance. "
+                "Shorten the question or choose another answer model."
+            )
+        return packed

@@ -82,6 +82,7 @@ class SearchResult:
     keyword_score: float = 0.0
     source_url: str = ""
     fetched_at: str = ""
+    matched_text: str = ""
 
 
 @dataclass(frozen=True)
