@@ -25,7 +25,8 @@ STOP_WORDS = frozenset(_STOP_WORDS.split())
 def normalize(text):
     text = unicodedata.normalize("NFKD", text).casefold()
     text = "".join(char for char in text if unicodedata.category(char) != "Mn")
-    return text.translate(str.maketrans({"ى": "ي", "ـ": ""}))
+    text = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    return text.translate(str.maketrans({"ى": "ي", "ـ": "", "\u200e": "", "\u200f": ""}))
 
 
 class KeywordIndex:

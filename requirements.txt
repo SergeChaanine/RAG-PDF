@@ -13,3 +13,4 @@ qdrant-client>=1.15,<2
 lancedb>=0.25,<1
 portalocker>=3,<4
 reportlab>=4,<5
+numpy>=1.26,<3

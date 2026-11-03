@@ -23,10 +23,17 @@ dependencies = [
     "qdrant-client>=1.15,<2",
     "lancedb>=0.25,<1",
     "portalocker>=3,<4",
+    "numpy>=1.26,<3",
     "reportlab>=4,<5",
 ]
 
 [project.optional-dependencies]
+gazette = [
+    "requests>=2.32,<3",
+    "lxml>=5,<7",
+    "Pillow>=11,<13",
+    "tesserocr>=2.12,<3",
+]
 crawl = [
     "scrapy==2.19.0",
     "trafilatura==2.0.0",
