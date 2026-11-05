@@ -6,6 +6,7 @@ import hashlib
 import math
 import sqlite3
 import struct
+from contextlib import closing
 from pathlib import Path
 
 
@@ -56,3 +57,17 @@ class EmbeddingCache:
 
     def close(self):
         self.db.close()
+
+    def seed_from(self, path):
+        """Reuse a previous cache's model-specific vectors without changing its file."""
+        path = Path(path).resolve()
+        if not path.is_file():
+            return
+        current = Path(self.db.execute("PRAGMA database_list").fetchone()[2]).resolve()
+        if path == current:
+            return
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
+            rows = source.execute("SELECT * FROM vectors WHERE model=?", (self.model_name,))
+            while batch := rows.fetchmany(256):
+                with self.db:
+                    self.db.executemany("INSERT OR IGNORE INTO vectors VALUES (?,?,?,?)", batch)

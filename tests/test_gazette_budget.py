@@ -2,6 +2,7 @@
 
 import copy
 import json
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -91,7 +92,7 @@ def test_413_retries_smaller_evidence_without_waiting_or_altering_question(monke
 
 def test_citations_to_dropped_sources_are_rejected():
     model = gazette_model()
-    model.gazette_input_token_budget = 1400
+    model.gazette_input_token_budget = 2000
     model._client.chat.completions.create.return_value = response("State Security. [Source 8]")
     with pytest.raises(ProviderError, match="invalid source"):
         model.answer("Who received the donation?", sources(oversized=False), visualization="off")
@@ -143,3 +144,16 @@ def test_unrelated_413_is_not_retried():
     with pytest.raises(ProviderError):
         model._request([])
     assert model._client.chat.completions.create.call_count == 1
+
+
+def test_best_page_keeps_surrounding_clauses_before_lower_ranked_evidence():
+    model = gazette_model()
+    selected = list(sources())
+    clause = "الغاية من السلفة دفع المساعدة الاجتماعية للعاملين."
+    page = "المادة الأولى: أعطيت المؤسسة سلفة خزينة.\n" * 30 + clause
+    selected[0] = replace(selected[0], text=page, matched_text="عنوان المرسوم فقط")
+    model.answer("What was the purpose?", selected, visualization="off")
+    sent = evidence(model._client.chat.completions.create.call_args)
+    assert sent[0]["text"] == page and clause in sent[0]["text"]
+    messages = model._client.chat.completions.create.call_args.kwargs["messages"]
+    assert _message_tokens(messages) <= 5000

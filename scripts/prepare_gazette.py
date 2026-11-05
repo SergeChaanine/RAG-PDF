@@ -1,4 +1,4 @@
-"""Prepare all saved 2026 gazette text for local bilingual RAG; resumes cached embeddings."""
+"""Prepare saved gazette years for local bilingual RAG; resume cached embeddings."""
 
 import argparse
 import json
@@ -17,8 +17,10 @@ from rag_pdf.gazette import (  # noqa: E402
     RERANKER_MODEL,
     GazetteIndex,
     active_gazette,
-    default_source,
+    default_sources,
+    now,
     prepare_gazette,
+    write_json,
 )
 from rag_pdf.reranking import LocalReranker  # noqa: E402
 
@@ -27,8 +29,11 @@ def main(argv=None):
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     settings = Settings.from_env()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, default=default_source())
-    parser.add_argument("--output", type=Path, default=settings.data_dir / "gazette/2026")
+    parser.add_argument(
+        "--source", type=Path, action="append", help="Repeat for multiple archives."
+    )
+    parser.add_argument("--output", type=Path, default=settings.data_dir / "gazette/library")
+    parser.add_argument("--reuse-cache", type=Path, action="append")
     parser.add_argument(
         "--ocr-dir", type=Path, default=(Path(os.environ.get("TEMP", ".")) / "lebanon-gazette-2026")
     )
@@ -52,13 +57,20 @@ def main(argv=None):
         model = LocalEmbeddingModel(args.embedding_model, args.device, args.batch_size)
         print(f"Embedding device: {model.device_label}", flush=True)
         package = prepare_gazette(
-            args.source,
+            args.source or default_sources(settings.data_dir),
             args.output,
             model,
             config=ChunkConfig(args.chunk_size, args.overlap),
             ocr_dir=args.ocr_dir if args.ocr_dir.is_dir() else None,
             progress=lambda record: print(json.dumps(record, ensure_ascii=False), flush=True),
+            reuse_caches=args.reuse_cache or [
+                settings.data_dir / "gazette/2026/embedding_cache.sqlite3"
+            ],
         )
+        write_json(settings.data_dir / "gazette/sources.json", {
+            "sources": [item["path"] for item in package.manifest["coverage"]["sources"]],
+            "updated_at": now(),
+        })
     print(
         json.dumps(
             {

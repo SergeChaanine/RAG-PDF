@@ -18,9 +18,9 @@ python -m streamlit run app.py --server.fileWatcherType none
 Set `GROQ_API_KEY` in `.env`. Existing installations only need the dependency update
 and a Streamlit restart. For development, install `requirements-dev.txt` too.
 
-## Lebanon Official Gazette 2026 chatbot
+## Lebanon Official Gazette chatbot (2024–2026)
 
-Enable **Lebanon Gazette 2026** in the app sidebar, or open its dedicated page:
+Enable **Lebanon Gazette** in the app sidebar, or open its dedicated page:
 
 ```powershell
 python -m streamlit run pages/2_Lebanon_Gazette.py
@@ -29,18 +29,21 @@ python -m streamlit run pages/2_Lebanon_Gazette.py
 The chatbot searches the complete **indexed** gazette snapshot with multilingual
 BGE-M3 embeddings, Arabic/English keyword search, multilingual reranking and cited
 page evidence. English questions receive English answers; Arabic questions receive
-Arabic answers. The sidebar can search all indexed issues or one selected issue.
+Arabic answers. The sidebar can search all indexed years or a selected year and
+issue. Mention the publication year when an issue number exists in several years.
 Saved indexes load directly without rebuilding the corpus during chat.
 
 ```powershell
-python scripts/prepare_gazette.py --source "C:\path\to\lebanese-official-gazette-2026"
+python scripts/prepare_gazette.py --source "C:\path\to\lebanese-official-gazette-2026" --source "C:\path\to\lebanese-official-gazette-2024-2025-main"
 python scripts/prepare_gazette.py --check
 ```
 
-Current coverage is **9,153 pages / 25,428 passages**, regular issues 1–37 plus
-seven supplements. The collection is partial; issue 37 is unfinished and issues
-38–46 are not indexed. The app displays coverage and can index new pages when they
-are published. See [preparation, retrieval, coverage and validation](docs/GAZETTE_RAG.md).
+The supplied snapshot has **16,762 OCR pages / 44,664 passages**: 1,508 pages from 2024, 6,101 from 2025
+and 9,153 from 2026. All three years have partial coverage. The app shows indexed
+and missing issues separately for each year, and keeps parts and supplements
+distinct in citations. Existing 2026 vectors are reused when preparing the combined
+index. Subsequent preparation runs remember the supplied source folders.
+See [preparation, retrieval, coverage and validation](docs/GAZETTE_RAG.md).
 
 ## Lebanon official gazette OCR (2026)
 

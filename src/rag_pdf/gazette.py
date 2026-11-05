@@ -23,15 +23,15 @@ from rag_pdf.embedding_cache import EmbeddingCache
 from rag_pdf.lexical import STOP_WORDS, normalize
 from rag_pdf.models import Answer, SearchResult
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 DATA_REPO = "https://github.com/SergeChaanine/lebanese-official-gazette-2026"
 EMBEDDING_MODEL = "BAAI/bge-m3"
 RERANKER_MODEL = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
 ISSUE_FOLDER = re.compile(r"issue_(\d{3})(?:_supplement_(\d+))?_(\d{4}-\d{2}-\d{2})$")
 PAGE_FOLDER = re.compile(r"page_(\d{4})$")
-GAZETTE_NOT_FOUND = "I could not find this information in the indexed 2026 gazette pages."
+GAZETTE_NOT_FOUND = "I could not find this information in the indexed Official Gazette pages."
 GAZETTE_NOT_FOUND_AR = (
-    "لم أتمكن من العثور على هذه المعلومة في صفحات الجريدة الرسمية لعام 2026 المفهرسة."
+    "لم أتمكن من العثور على هذه المعلومة في صفحات الجريدة الرسمية المفهرسة."
 )
 
 
@@ -103,7 +103,7 @@ def _original_metadata(ocr_dir):
     return lookup, discovery
 
 
-def read_corpus(source, *, ocr_dir=None):
+def _read_flat_corpus(source, *, ocr_dir=None):
     source = Path(source).expanduser().resolve()
     if not source.is_dir():
         raise ValueError(f"Gazette text folder does not exist: {source}")
@@ -205,6 +205,70 @@ def read_corpus(source, *, ocr_dir=None):
     return pages, fingerprint, coverage
 
 
+def read_corpus(source, *, ocr_dir=None):
+    from rag_pdf.gazette_import import read_historical
+
+    sources = [source] if isinstance(source, (str, Path)) else list(source)
+    sources = list(dict.fromkeys(Path(path).expanduser().resolve() for path in sources))
+    pages, by_year, provenance, seen = [], {}, [], set()
+    for path in sources:
+        if not path.is_dir():
+            raise ValueError(f"Gazette text folder does not exist: {path}")
+        historical = (path / "ocr_text").is_dir() or any(
+            (directory / "ocr_text").is_dir() for directory in path.iterdir()
+            if directory.is_dir() and re.fullmatch(r"\d{4}", directory.name)
+        )
+        if historical:
+            imported, years = read_historical(path, clean_ocr)
+        else:
+            imported, _, coverage = _read_flat_corpus(path, ocr_dir=ocr_dir)
+            for page in imported:
+                page["year"] = int(page["published"][:4])
+            for item in coverage["partial_issues"]:
+                item["year"] = coverage["year"]
+            years = {str(coverage["year"]): coverage}
+        for page in imported:
+            if page["page_id"] in seen:
+                raise ValueError("Overlapping gazette sources contain the same issue/part/page.")
+            seen.add(page["page_id"])
+        if set(by_year) & set(years):
+            raise ValueError("Supply one complete source folder per publication year.")
+        pages.extend(imported)
+        by_year.update(years)
+        provenance.append({"path": str(path), "pages": len(imported),
+                           "years": sorted(map(int, years))})
+    if not pages:
+        raise ValueError("No gazette OCR pages were found in the supplied sources.")
+    years = sorted(map(int, by_year))
+    if len(years) == 1:
+        coverage = dict(by_year[str(years[0])])
+    else:
+        coverage = {
+            "year": None, "page_count": len(pages),
+            "issue_count": sum(v["issue_count"] for v in by_year.values()),
+            "regular_issues": sorted({n for v in by_year.values() for n in v["regular_issues"]}),
+            "supplements": sum(v["supplements"] for v in by_year.values()),
+            "partial_issues": [i for v in by_year.values() for i in v["partial_issues"]],
+            "missing_regular_issues": [],  # Counts require a publication year.
+            "discovery_verified": all(v["discovery_verified"] for v in by_year.values()),
+            "complete": all(v["complete"] for v in by_year.values()),
+        }
+    coverage.update(years=years, by_year=by_year, sources=provenance)
+    return pages, digest(json.dumps(pages, sort_keys=True, ensure_ascii=False)), coverage
+
+
+def coverage_by_year(coverage):
+    """Read both legacy 2026 packages and multi-year packages."""
+    return coverage.get("by_year") or {str(coverage["year"]): coverage}
+
+
+def default_sources(data_dir):
+    path = Path(data_dir) / "gazette/sources.json"
+    if path.is_file():
+        return [Path(value) for value in json.loads(path.read_text(encoding="utf-8"))["sources"]]
+    return [default_source()]
+
+
 def plan_chunks(pages, tokenizer, config):
     length = lambda text: len(tokenizer.encode(text, add_special_tokens=False))  # noqa: E731
     chunks = []
@@ -253,14 +317,17 @@ def active_gazette(data_dir):
         return None
 
 
-def prepare_gazette(source, output, embedder, *, config=None, ocr_dir=None, progress=None):
+def prepare_gazette(
+    source, output, embedder, *, config=None, ocr_dir=None, progress=None, reuse_caches=(),
+):
     config = config or ChunkConfig(384, 20)
     root = Path(output).expanduser().resolve()
-    if root.is_relative_to(Path(source).expanduser().resolve()):
+    sources = [source] if isinstance(source, (str, Path)) else list(source)
+    if any(root.is_relative_to(Path(path).expanduser().resolve()) for path in sources):
         raise ValueError("Keep the search package outside the original text repository.")
     root.mkdir(parents=True, exist_ok=True)
     with portalocker.Lock(str(root / "prepare.lock"), timeout=1):
-        pages, fingerprint, coverage = read_corpus(source, ocr_dir=ocr_dir)
+        pages, fingerprint, coverage = read_corpus(sources, ocr_dir=ocr_dir)
         signature = {
             "format": FORMAT_VERSION,
             "corpus": fingerprint,
@@ -320,6 +387,8 @@ def prepare_gazette(source, output, embedder, *, config=None, ocr_dir=None, prog
         cache = EmbeddingCache(root / "embedding_cache.sqlite3", embedder.model_name)
         matrix = None
         try:
+            for path in reuse_caches:
+                cache.seed_from(path)
             for offset in range(0, len(chunks), 128):
                 batch = chunks[offset : offset + 128]
                 texts = [chunk["text"] for chunk in batch]
@@ -387,7 +456,7 @@ class GazetteIndex:
         self.manifest = json.loads((self.path / "manifest.json").read_text(encoding="utf-8"))
         if (
             self.manifest.get("state") != "ready"
-            or self.manifest.get("format_version") != FORMAT_VERSION
+            or self.manifest.get("format_version") not in {1, FORMAT_VERSION}
         ):
             raise ValueError("Gazette package is incomplete or incompatible; prepare it first.")
         for name, expected in self.manifest["files"].items():
@@ -399,6 +468,8 @@ class GazetteIndex:
         self.vectors = np.load(self.path / "vectors.npy", mmap_mode="r", allow_pickle=False)
         with self.connect() as db:
             self.pages = {row[0]: json.loads(row[1]) for row in db.execute("SELECT * FROM pages")}
+            for page in self.pages.values():
+                page.setdefault("year", int(page["published"][:4]))
             self.chunks = [
                 json.loads(row[0]) for row in db.execute("SELECT payload FROM chunks ORDER BY id")
             ]
@@ -410,20 +481,38 @@ class GazetteIndex:
             or len(self.pages) != self.manifest["coverage"]["page_count"]
         ):
             raise ValueError("Gazette vector, keyword, and page counts do not match.")
+        self._chunk_years = np.asarray([self.pages[c["page"]]["year"] for c in self.chunks])
+        self._chunk_issues = np.asarray([self.pages[c["page"]]["issue"] for c in self.chunks])
+        self._page_chunks, self._instruments = {}, {}
+        for row, chunk in enumerate(self.chunks):
+            self._page_chunks.setdefault(chunk["page"], []).append(row)
+        heading = re.compile(
+            r"(?m)^\s*(?:ال)?(مرسوم|قانون|قرار)\s*(?:رقم|رفم|زقم)\s*"
+            r"(\d+(?:/\d+)?)\b"
+        )
+        for page_id, page in self.pages.items():
+            text = "\n".join(normalize(line) for line in
+                             [*page["text"].splitlines(), *page.get("entry_titles", [])])
+            for kind, number in heading.findall(text):
+                kind = {"مرسوم": "decree", "قانون": "law", "قرار": "decision"}[kind]
+                self._instruments.setdefault((kind, number), set()).add(page_id)
 
     def connect(self):
         return closing(
             sqlite3.connect((self.path / "corpus.sqlite3").as_uri() + "?mode=ro", uri=True)
         )
 
-    def search(self, queries, embeddings, *, top_k=8, issue=None, reranker=None):
+    def search(self, queries, embeddings, *, top_k=8, issue=None, year=None, reranker=None):
         if not 1 <= top_k <= 20:
             raise ValueError("Top K must be between 1 and 20.")
         scores = {}
         limit = 40
-        eligible = np.asarray(
-            [issue is None or self.pages[c["page"]]["issue"] == issue for c in self.chunks]
-        )
+        eligible = np.ones(len(self.chunks), dtype=bool)
+        if issue is not None:
+            eligible &= self._chunk_issues == issue
+        if year is not None:
+            years = [year] if isinstance(year, int) else list(year)
+            eligible &= np.isin(self._chunk_years, years)
         if not eligible.any():
             return ()
         for query, vector in zip(queries, embeddings, strict=True):
@@ -442,13 +531,46 @@ class GazetteIndex:
                 with self.connect() as db:
                     rows = db.execute(
                         "SELECT rowid FROM search WHERE search MATCH ? "
-                        "ORDER BY bm25(search) LIMIT 250",
+                        "ORDER BY bm25(search)",
                         (match,),
-                    ).fetchall()
-                accepted = [row[0] - 1 for row in rows if eligible[row[0] - 1]][:limit]
+                    )
+                    accepted = []
+                    for row in rows:
+                        if eligible[row[0] - 1]:
+                            accepted.append(row[0] - 1)
+                        if len(accepted) == limit:
+                            break
                 for rank, row in enumerate(accepted):
                     scores[row] = scores.get(row, 0) + 1 / (60 + rank)
-        order = sorted(scores, key=lambda row: (-scores[row], row))[:40]
+        # A cross-encoder's 512-token window can miss a decree heading near the
+        # end of an Arabic passage. Retain exact source headings independently.
+        requested = set()
+        for query in queries:
+            text = normalize(query)
+            requested.update(re.findall(
+                r"\b(decree|law|decision)\s*(?:number\s*|no\.?\s*|#\s*)?"
+                r"(\d+(?:/\d+)?)\b", text
+            ))
+            for kind, number in re.findall(
+                r"(?:ال)?(مرسوم|قانون|قرار)\s*(?:رقم\s*)?(\d+(?:/\d+)?)\b", text
+            ):
+                kind = {"مرسوم": "decree", "قانون": "law", "قرار": "decision"}[kind]
+                requested.add((kind, number))
+        pinned_pages, pinned_rows = set(), []
+        for instrument in sorted(requested):
+            for page_id in sorted(self._instruments.get(instrument, ())):
+                rows = self._page_chunks[page_id]
+                if not eligible[rows[0]]:
+                    continue
+                pinned_pages.add(self.pages[page_id]["page_id"])
+                row = next((row for row in rows if re.search(
+                    r"\b" + re.escape(instrument[1]) + r"\b", normalize(self.chunks[row]["text"])
+                )), rows[0])
+                pinned_rows.append(row)
+                scores.setdefault(row, 1 / 60)
+        order = list(dict.fromkeys([
+            *pinned_rows, *sorted(scores, key=lambda row: (-scores[row], row))
+        ]))[:40]
         candidates = []
         for row in order:
             chunk = self.chunks[row]
@@ -478,6 +600,10 @@ class GazetteIndex:
                 replace(hit, retrieval_method=hit.retrieval_method + " + multilingual reranker")
                 for hit, _ in reranker.rank(rerank_query, candidates)
             ]
+        pinned_indices = set(pinned_rows)
+        candidates.sort(key=lambda hit: (
+            hit.chunk_index not in pinned_indices, hit.document_id not in pinned_pages,
+        ))
         # Parent page expansion gives whole clauses instead of isolated OCR fragments.
         selected, seen, used = [], set(), 0
         for hit in candidates:
@@ -508,9 +634,10 @@ class GazetteChat:
     def __init__(self, index, embedder, language_model, reranker=None):
         self.index, self.embedder = index, embedder
         self.language_model, self.reranker = language_model, reranker
+        self.language_model.evidence_domain = "gazette"
         self._vectors = lru_cache(maxsize=128)(lambda queries: self.embedder.embed_queries(queries))
 
-    def answer(self, question, history=(), *, top_k=8, issue=None):
+    def answer(self, question, history=(), *, top_k=8, issue=None, year=None):
         from rag_pdf.llm import _text_language
 
         if not question.strip() or len(question) > 4000:
@@ -518,10 +645,38 @@ class GazetteChat:
         standalone, queries = self.language_model.prepare_search(
             question,
             history,
-            ("Lebanese Official Gazette 2026",),
+            ("Lebanese Official Gazette; publication year distinguishes identical issue numbers",),
         )
         if standalone.startswith("CLARIFY:"):
             return Answer(standalone.removeprefix("CLARIFY:").strip(), "")
+        # Use publication-year expressions, not every four-digit decree/law number.
+        text = normalize(standalone)
+        explicit_years = {
+            int(value) for value in re.findall(
+                r"(?:\bissue\s+\d+\s+(?:of|from|in|for)\s+|"
+                r"\b(?:gazette|published|publication)\s+"
+                r"(?:(?:of|for|in|from|the|year)\s+)*|"
+                r"(?:العدد|عدد)\s*(?:رقم\s*)?\d+\s*(?:لعام|لسنة|عام|سنة)\s*|"
+                r"(?:الجريدة الرسمية|المنشور|المنشورة)\s*(?:في\s*)?"
+                r"(?:لعام|لسنة|عام|سنة)\s*)(20\d{2})\b", text
+            )
+        }
+        explicit_years.update(int(value) for value in re.findall(
+            r"\b(20\d{2})\s+(?:gazette|issues?)\b", text
+        ))
+        if explicit_years:
+            explicit_years.update(int(value) for value in re.findall(
+                r"(?:\band\b|\bversus\b|\bvs\b|و|/|&)\s*(?:عام\s*)?(20\d{2})\b", text
+            ))
+        if year is not None and explicit_years and explicit_years != {year}:
+            clarification = (
+                "غيّر مرشح السنة ليطابق سنة النشر المطلوبة، أو اختر جميع السنوات."
+                if _text_language(question) == "Arabic" else
+                "Change the year filter to the requested publication year, or select all years."
+            )
+            return Answer(clarification, standalone)
+        if year is None and explicit_years:
+            year = tuple(sorted(explicit_years))
         if issue is None:
             explicit = set(
                 int(number)
@@ -535,13 +690,37 @@ class GazetteChat:
         not_found = (
             GAZETTE_NOT_FOUND_AR if _text_language(question) == "Arabic" else GAZETTE_NOT_FOUND
         )
-        if issue is not None and not any(
-            page["issue"] == issue for page in self.index.pages.values()
-        ):
+        years = None if year is None else ({year} if isinstance(year, int) else set(year))
+        scoped = issue is not None or years is not None
+        pages = list(self.index.pages.values()) if scoped else []
+
+        def publication_year(page):
+            return int(page.get("year") or page.get("published", "2026")[:4])
+
+        available = {
+            publication_year(page) for page in pages
+        }
+        if years is not None and not years.issubset(available):
             return Answer(not_found, standalone)
+        matching = [page for page in pages
+                    if (issue is None or page["issue"] == issue)
+                    and (years is None or publication_year(page) in years)]
+        if scoped and not matching:
+            return Answer(not_found, standalone)
+        if issue is not None and years is None and len({
+            publication_year(page) for page in matching
+        }) > 1:
+            clarification = (
+                "أي سنة نشر تقصد لهذا العدد؟ حدد السنة في السؤال أو في مرشح السنة."
+                if _text_language(question) == "Arabic" else
+                "Which publication year do you mean for this issue? Specify it in the question "
+                "or select the year filter."
+            )
+            return Answer(clarification, standalone)
         queries = tuple(dict.fromkeys([standalone, *queries]))
         sources = self.index.search(
-            queries, self._vectors(queries), top_k=top_k, issue=issue, reranker=self.reranker
+            queries, self._vectors(queries), top_k=top_k, issue=issue, year=year,
+            reranker=self.reranker,
         )
         if not sources:
             return Answer(not_found, standalone)

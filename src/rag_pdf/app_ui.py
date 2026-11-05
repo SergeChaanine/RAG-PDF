@@ -27,10 +27,10 @@ def render_application(*, default_usek=False, default_gazette=False):
         on_change=_choose_usek,
     )
     gazette = st.sidebar.toggle(
-        "Lebanon Gazette 2026",
+        "Lebanon Gazette",
         value=default_gazette,
         key="gazette_chatbot_enabled",
-        help="Search all indexed 2026 gazette issues and supplements in English or Arabic.",
+        help="Search indexed gazette years, issues and supplements in English or Arabic.",
         on_change=_choose_gazette,
     )
     if gazette:

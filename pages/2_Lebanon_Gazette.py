@@ -1,4 +1,4 @@
-"""Open the prepared Lebanese Official Gazette 2026 bilingual chatbot."""
+"""Open the prepared Lebanese Official Gazette bilingual chatbot for all indexed years."""
 
 import sys
 from pathlib import Path
