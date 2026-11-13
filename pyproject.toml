@@ -38,6 +38,8 @@ crawl = [
     "scrapy==2.19.0",
     "trafilatura==2.0.0",
     "lxml>=5,<7",
+    "xlrd>=2.0,<3",
+    "striprtf>=0.0.26,<1",
 ]
 dev = [
     "pytest>=8,<10",

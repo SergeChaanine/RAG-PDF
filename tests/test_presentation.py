@@ -105,6 +105,18 @@ def test_changed_settings_do_not_replace_a_ready_presentation(tmp_path):
     assert load_prepared_website(prepared.path).index.index_id == prepared.index.index_id
 
 
+def test_selected_crawl_does_not_automatically_open_an_older_package(tmp_path):
+    crawl = export(tmp_path / "old-crawl", [html_record()])
+    prepared = prepare_website(crawl, tmp_path / "package", FakeEmbedder(), data_dir=tmp_path)
+    assert active_presentation(tmp_path, crawl_dir=crawl) == prepared.path
+    assert active_presentation(tmp_path, crawl_dir=tmp_path / "new-crawl") is None
+    manifest_path = prepared.path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    manifest["dataset"]["crawl_report"]["origin_crawl"] = str(tmp_path / "new-crawl")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert active_presentation(tmp_path, crawl_dir=tmp_path / "new-crawl") == prepared.path
+
+
 def test_vector_cache_is_persistent_and_separates_models(tmp_path):
     path = tmp_path / "cache.sqlite3"
     cache = EmbeddingCache(path, "first-model")

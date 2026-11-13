@@ -74,14 +74,19 @@ def test_catalogue_year_filters_both_dense_and_keyword_candidates(tmp_path, back
         store.close()
 
 
-def test_financial_aid_question_includes_complete_responsible_office_page(tmp_path):
+@pytest.mark.parametrize("path", [
+    "/student-service-offices/financial-aid-office",
+    "/all-offices/financial-aid-office",
+    "/admission/scholarships-financial-aid/financial-aid",
+])
+def test_financial_aid_question_includes_complete_responsible_office_page(tmp_path, path):
     from test_website import export
 
     from rag_pdf.website import load_crawl_dataset
 
     record = {
         **html_record(),
-        "final_url": "https://www.usek.edu.lb/student-service-offices/financial-aid-office",
+        "final_url": "https://www.usek.edu.lb" + path,
         "text": "Step 1: Request the certificate.\nStep 2: Complete the aid form.",
     }
     dataset = load_crawl_dataset(export(tmp_path / "crawl", [record]))

@@ -11,7 +11,11 @@ from dotenv import load_dotenv  # noqa: E402
 
 from rag_pdf.config import ChunkConfig, Settings  # noqa: E402
 from rag_pdf.embeddings import LocalEmbeddingModel  # noqa: E402
-from rag_pdf.presentation import load_prepared_website, prepare_website  # noqa: E402
+from rag_pdf.presentation import (  # noqa: E402
+    active_presentation,
+    load_prepared_website,
+    prepare_website,
+)
 from rag_pdf.reranking import LocalReranker  # noqa: E402
 
 
@@ -19,10 +23,8 @@ def main(argv=None):
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     settings = Settings.from_env()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--crawl-dir", type=Path, default=settings.data_dir / "usek" / "full")
-    parser.add_argument(
-        "--output", type=Path, default=settings.data_dir / "presentations" / "usek-full"
-    )
+    parser.add_argument("--crawl-dir", type=Path, default=settings.usek_source)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--embedding-model", default=settings.embedding_model)
     parser.add_argument("--device", default=settings.embedding_device)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -37,6 +39,10 @@ def main(argv=None):
         help="Verify a completed package without loading a model or embedding.",
     )
     options = parser.parse_args(argv)
+    options.output = options.output or (
+        active_presentation(settings.data_dir, crawl_dir=settings.usek_crawl_dir)
+        if options.check else None
+    ) or settings.usek_package
     if options.check:
         prepared = load_prepared_website(options.output)
         print(

@@ -17,7 +17,7 @@ def main(argv=None):
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--crawl-dir", type=Path, default=Settings.from_env().data_dir / "usek" / "full"
+        "--crawl-dir", type=Path, default=Settings.from_env().usek_source
     )
     parser.add_argument("--limit", type=int, default=0, help="Usable sources to check; 0=all.")
     parser.add_argument(

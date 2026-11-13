@@ -62,6 +62,20 @@ class Settings:
     embedding_device: str = "auto"
     embedding_batch_size: int = 64
     data_dir: Path = field(default_factory=default_data_dir)
+    usek_crawl_dir: Path | None = None
+    usek_prepared_dir: Path | None = None
+
+    @property
+    def usek_source(self) -> Path:
+        return self.usek_crawl_dir or self.data_dir / "usek" / "full"
+
+    @property
+    def usek_package(self) -> Path:
+        if self.usek_prepared_dir:
+            return self.usek_prepared_dir
+        if self.usek_crawl_dir:
+            return self.usek_crawl_dir.parent / "prepared"
+        return self.data_dir / "presentations" / "usek-full"
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -78,4 +92,14 @@ class Settings:
             embedding_device=os.getenv("EMBEDDING_DEVICE", "auto").strip(),
             embedding_batch_size=int(os.getenv("EMBEDDING_BATCH_SIZE", "64")),
             data_dir=data_dir,
+            usek_crawl_dir=(
+                Path(os.path.expandvars(os.environ["USEK_CRAWL_DIR"])).expanduser()
+                if os.getenv("USEK_CRAWL_DIR", "").strip()
+                else None
+            ),
+            usek_prepared_dir=(
+                Path(os.path.expandvars(os.environ["USEK_PREPARED_DIR"])).expanduser()
+                if os.getenv("USEK_PREPARED_DIR", "").strip()
+                else None
+            ),
         )

@@ -73,7 +73,7 @@ def render_presentation(settings, key, active):
     with st.sidebar:
         package_path = st.text_input(
             "Prepared presentation package",
-            str(active or settings.data_dir / "presentations" / "usek-full"),
+            str(active or settings.usek_package),
         )
         names = list(dict.fromkeys([*LLM_MODELS, settings.groq_model]))
         answer_name = st.selectbox(
@@ -101,16 +101,19 @@ def render_presentation(settings, key, active):
     columns = st.columns(3)
     columns[0].metric("Searchable sources", index.document_count)
     columns[1].metric("Webpages", counts.get("html", 0))
-    columns[2].metric("PDF documents", counts.get("pdf", 0))
+    columns[2].metric("Documents", sum(count for kind, count in counts.items() if kind != "html"))
     st.success(f"Ready · {index.chunk_count:,} saved chunks · {embedder.device_label}")
+    states = dataset.crawl_report.get("states", {})
+    if states.get("queued", 0) or states.get("fetching", 0):
+        st.info("This is a searchable checkpoint. The fresh website crawl is still in progress.")
     with st.expander("Prepared dataset details"):
         st.write(f"Prepared: {prepared.manifest['created_at']}")
         st.write(f"Embedding model: {prepared.manifest['embedding_model']}")
         st.write(f"Package: {prepared.path}")
         st.caption(
             f"{len(dataset.issues)} records excluded during preparation. "
-            "Answers cover the usable saved sources; crawl failures and PDFs "
-            "without native text are not included."
+            "Answers cover the usable saved sources; crawl and extraction failures "
+            "are not included."
         )
         for issue in dataset.issues[:100]:
             st.caption(issue)
@@ -197,7 +200,11 @@ def render_website():
             key = str(st.secrets.get("GROQ_API_KEY", ""))
     st.title("USEK Chatbot")
     st.caption("Ask about registration, admissions, financial aid, and other saved USEK sources.")
-    active = active_presentation(settings.data_dir)
+    if settings.usek_prepared_dir:
+        active = (settings.usek_package if (settings.usek_package / "manifest.json").is_file()
+                  else None)
+    else:
+        active = active_presentation(settings.data_dir, crawl_dir=settings.usek_crawl_dir)
     configure_sources = st.sidebar.checkbox(
         "Configure USEK sources", value=active is None, key="usek_configure_sources",
     )
@@ -206,7 +213,7 @@ def render_website():
         return
     with st.sidebar:
         crawl_path = st.text_input(
-            "Crawl directory or documents.jsonl", str(settings.data_dir / "usek" / "full")
+            "Crawl directory or documents.jsonl", str(settings.usek_source)
         )
         limit = st.number_input("Sources to load (0 = all)", min_value=0, value=0, step=20)
         clean_html = st.checkbox("Clean saved webpage HTML again", value=True)

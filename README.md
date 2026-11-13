@@ -62,6 +62,9 @@ and OCR limitations](docs/LEBANON_GAZETTE.md).
 
 ## USEK website crawl and chatbot
 
+For the redesigned website, Office downloads, versioned snapshots and the automated
+crawl-to-index workflow, see [the fresh USEK snapshot workflow](docs/USEK_REFRESH.md).
+
 Version 0.2 adds **USEK Website** in the Streamlit sidebar. It reads your saved
 `documents.jsonl` crawl export, re-cleans saved HTML, indexes webpages and PDFs together,
 and answers with official source links and original PDF page numbers. The running

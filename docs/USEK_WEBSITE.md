@@ -1,5 +1,10 @@
 # USEK crawl and website chatbot
 
+For the redesigned website and current versioned crawl-to-index workflow, use
+[USEK_REFRESH.md](USEK_REFRESH.md). It includes Next.js discovery, Office documents,
+the new source settings and safe switching between snapshots. The legacy snapshot
+and presentation workflow below remains supported.
+
 Version 0.2 adds a recursive crawler, a saved-crawl importer, and a USEK Website page in
 the existing Streamlit app. Uploaded-document chat remains available on the main page.
 

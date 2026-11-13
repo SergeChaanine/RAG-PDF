@@ -142,12 +142,20 @@ def catalogue_scope(documents, queries):
 def financial_aid_office_source(documents, queries):
     if "financial aid" not in " ".join(queries).casefold():
         return None
-    for doc in documents:
+    paths = (
+        "/admission/scholarships-financial-aid/financial-aid",
+        "/all-offices/financial-aid-office",
+        "/student-service-offices/financial-aid-office",
+        "/admission/scholarships-financial-aid",
+    )
+    candidates = sorted(
+        (doc for doc in documents if urlsplit(doc.source_url).path.rstrip("/").casefold() in paths),
+        key=lambda doc: paths.index(urlsplit(doc.source_url).path.rstrip("/").casefold()),
+    )
+    for doc in candidates:
         if (
             doc.file_type == "html"
             and doc.pages
-            and urlsplit(doc.source_url).path.rstrip("/").casefold()
-            == "/student-service-offices/financial-aid-office"
         ):
             page = doc.pages[0]
             return SearchResult(

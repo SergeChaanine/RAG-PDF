@@ -104,12 +104,22 @@ def _dataset(root, state):
     )
 
 
-def active_presentation(data_dir):
+def active_presentation(data_dir, *, crawl_dir=None):
     """Return only a completed package selected by the preparation command."""
     pointer = Path(data_dir) / "presentations" / "active.json"
     try:
         path = Path(json.loads(pointer.read_text("utf-8"))["path"])
         if (path / "manifest.json").is_file():
+            if crawl_dir is not None:
+                manifest = json.loads((path / "manifest.json").read_text("utf-8"))
+                origin = manifest.get("dataset", {}).get("crawl_report", {}).get("origin_crawl")
+                source = manifest.get("parameters", {}).get("source", "")
+                selected = Path(crawl_dir).resolve()
+                matches = (origin and Path(origin).resolve() == selected) or (
+                    source and Path(source).resolve().parent == selected
+                )
+                if not matches:
+                    return None
             return path
     except (OSError, ValueError, KeyError, TypeError):
         pass

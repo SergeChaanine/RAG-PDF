@@ -13,10 +13,11 @@ from urllib.parse import urlsplit
 import portalocker
 
 from rag_pdf.chunking import chunk_document
+from rag_pdf.crawl_formats import ASSET_HOST, ASSET_PREFIX, DOCUMENT_TYPES
 from rag_pdf.document_processing import make_table
 from rag_pdf.errors import ValidationError
 from rag_pdf.lexical import KeywordIndex
-from rag_pdf.models import ExtractedDocument, PageText, TextChunk
+from rag_pdf.models import DocumentTable, ExtractedDocument, PageText, TextChunk
 from rag_pdf.service import build_index_id, library_id
 
 
@@ -68,7 +69,11 @@ def official_source_url(value):
         parts.scheme not in {"https", "http"}
         or parts.username
         or parts.password
-        or not (host == "usek.edu.lb" or host.endswith(".usek.edu.lb"))
+        or not (
+            host == "usek.edu.lb"
+            or host.endswith(".usek.edu.lb")
+            or (host == ASSET_HOST and parts.path.startswith(ASSET_PREFIX))
+        )
     ):
         raise ValueError("Source URL must be an HTTP(S) USEK URL.")
     return value
@@ -94,8 +99,8 @@ def _record_document(record, root, reextract_html):
         raise ValueError("Record must be a JSON object.")
     url = official_source_url(record.get("final_url") or record.get("source_url", ""))
     source_type = record.get("source_type")
-    if source_type not in {"html", "pdf"}:
-        raise ValueError("Only HTML and PDF crawl records are supported.")
+    if source_type not in {"html", *DOCUMENT_TYPES}:
+        raise ValueError("Unsupported crawl document format.")
     if record.get("text_available") is False:
         raise ValueError("No native text was extracted; OCR or manual review is needed.")
     warnings = [str(value) for value in record.get("warnings", [])]
@@ -103,7 +108,7 @@ def _record_document(record, root, reextract_html):
     if not isinstance(text, str):
         raise ValueError("Extracted text must be a string.")
     if source_type == "html" and reextract_html and record.get("raw_path"):
-        relative = Path(record["raw_path"])
+        relative = Path(record.get("original_path") or record["raw_path"])
         snapshot = (root / relative).resolve()
         if relative.is_absolute() or not snapshot.is_relative_to(root.resolve()):
             raise ValueError("HTML snapshot path escapes the crawl directory.")
@@ -112,7 +117,12 @@ def _record_document(record, root, reextract_html):
                 from rag_pdf.crawl_core import extract_html
 
                 # Crawler snapshots are UTF-8, independently of the original page charset.
-                parsed, _ = extract_html(snapshot.read_text("utf-8"), url)
+                content = (
+                    snapshot.read_bytes()
+                    if record.get("original_path")
+                    else (snapshot.read_text("utf-8"))
+                )
+                parsed, _ = extract_html(content, url)
                 if parsed.get("restricted"):
                     raise ValueError("Login page cannot be used as public university evidence.")
                 text = parsed["text"]
@@ -125,6 +135,21 @@ def _record_document(record, root, reextract_html):
     if source_type == "html":
         pages = _html_sections(text)
         page_count = 0
+    elif source_type != "pdf":
+        pages = tuple(PageText(**section) for section in record.get("sections", []))
+        if not pages and text.strip():
+            pages = (PageText(0, text, "Document text"),)
+        page_count = int(record.get("page_count", 0))
+        for table in record.get("document_tables", []):
+            tables.append(
+                DocumentTable(
+                    **{
+                        **table,
+                        "headers": tuple(table["headers"]),
+                        "rows": tuple(tuple(row) for row in table["rows"]),
+                    }
+                )
+            )
     else:
         pages, seen = [], set()
         for page in record.get("pages", []):
@@ -162,8 +187,8 @@ def _record_document(record, root, reextract_html):
         raise ValueError("No usable text remains after webpage cleanup.")
     title = str(record.get("title") or url).strip()
     filename = title
-    if source_type == "pdf":
-        filename += f" ({Path(urlsplit(url).path).name or 'document.pdf'})"
+    if source_type != "html":
+        filename += f" ({Path(urlsplit(url).path).name or 'document.' + source_type})"
     fetched_at = str(record.get("fetched_at") or "")
     identity = json.dumps(
         [

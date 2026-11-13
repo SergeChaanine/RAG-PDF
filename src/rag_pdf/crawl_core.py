@@ -10,8 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
-DEFAULT_START = "https://www.usek.edu.lb/en/home"
-DEFAULT_HOSTS = ("www.usek.edu.lb", "usek.edu.lb")
+from rag_pdf.crawl_formats import ASSET_HOST, ASSET_PREFIX, next_page_data
+
+DEFAULT_START = "https://www.usek.edu.lb/"
+DEFAULT_HOSTS = ("www.usek.edu.lb", "usek.edu.lb", ASSET_HOST)
 SKIP_SUFFIXES = frozenset(
     [
         ".jpg",
@@ -44,12 +46,6 @@ SKIP_SUFFIXES = frozenset(
         ".7z",
         ".exe",
         ".dmg",
-        ".doc",
-        ".docx",
-        ".xls",
-        ".xlsx",
-        ".ppt",
-        ".pptx",
     ]
 )
 
@@ -83,6 +79,8 @@ def normalize_url(href, base, hosts=DEFAULT_HOSTS, include_subdomains=False):
         ):
             return None
         port = parts.port
+        if host == ASSET_HOST and not parts.path.startswith(ASSET_PREFIX):
+            return None
         netloc = host
         if port and (parts.scheme.lower(), port) not in {("https", 443), ("http", 80)}:
             netloc = f"{host}:{port}"
@@ -111,6 +109,8 @@ def extract_html(content, url):
     bases = tree.xpath("//base/@href")
     base = urljoin(url, bases[0]) if bases else url
     links = tree.xpath("//a/@href | //iframe/@src | //embed/@src | //object/@data")
+    data_links, fragments = next_page_data(tree)
+    links.extend(data_links)
     links = list(dict.fromkeys(urljoin(base, link) for link in links))
     title = " ".join(tree.xpath("//title/text()")).strip() or url
     language = tree.get("lang", "") or "und"
@@ -130,12 +130,35 @@ def extract_html(content, url):
         for key, value in list(node.attrib.items()):
             if key.lower() == "style" or "data:image/" in value.lower():
                 del node.attrib[key]
+    if fragments:
+        supplement = html.Element("section", {"data-usek-cms": "true"})
+        existing = " ".join(tree.text_content().split())
+        for fragment in fragments:
+            try:
+                node = html.fromstring(fragment)
+                body = " ".join(node.text_content().split())
+                if body and body not in existing:
+                    for unsafe in node.xpath(".//script | .//style | .//img | .//iframe"):
+                        unsafe.drop_tree()
+                    supplement.append(node)
+                    existing += " " + body
+            except (ValueError, TypeError):
+                continue
+        if len(supplement):
+            containers = tree.xpath("//main | //article")
+            target = containers[0] if containers else tree
+            target.append(supplement)
     snapshot = html.tostring(tree, encoding="utf-8", method="html")
     # USEK's WebForms body contains a repeated global navigation menu.
     content_nodes = tree.xpath(
         "//*[@id='PlaceHolderBody_divMainContentHolder'] | //main | //article"
     )
     container = content_nodes[0] if content_nodes else tree
+    # Next.js streams the actual page in sibling S: containers, then moves it
+    # into an initially empty <main> in the browser. Read those static nodes too.
+    streamed = tree.xpath("//*[@id and starts-with(@id, 'S:')]")
+    if streamed and len(container.text_content().strip()) < 150:
+        container = tree
     for node in container.xpath(
         ".//header | .//footer | .//nav | .//*[@role='navigation'] | .//input | .//button"
         " | .//select | .//textarea | .//*[contains(concat(' ', normalize-space(@class), ' '),"
@@ -304,7 +327,7 @@ class CrawlStore:
 
     def save_document(self, task, response_url, content, source_type, parsed, snapshot=None):
         content_hash, raw_hash = digest(parsed.get("text", "")), digest(content)
-        suffix = "html" if source_type == "html" else "pdf"
+        suffix = source_type
         relative_raw = f"{source_type}/{raw_hash}.{suffix}"
         raw_path = self.output / relative_raw
         raw_path.parent.mkdir(exist_ok=True)
@@ -312,6 +335,13 @@ class CrawlStore:
             temporary = raw_path.with_suffix(".tmp")
             temporary.write_bytes(snapshot if snapshot is not None else content)
             temporary.replace(raw_path)
+        original = f"responses/{raw_hash}.{suffix}"
+        original_path = self.output / original
+        original_path.parent.mkdir(exist_ok=True)
+        if snapshot is not None and not original_path.exists():
+            temporary = original_path.with_suffix(".tmp")
+            temporary.write_bytes(content)
+            temporary.replace(original_path)
         record = {
             **parsed,
             "source_url": task["url"],
@@ -326,6 +356,7 @@ class CrawlStore:
             "download_sha256": raw_hash,
             "raw_sha256": digest(snapshot if snapshot is not None else content),
             "raw_path": relative_raw,
+            "original_path": original if snapshot is not None else relative_raw,
             "text_available": parsed.get("text_available", bool(parsed.get("text", "").strip())),
         }
         relative_record = f"records/{digest(task['url'])}.json"
@@ -338,7 +369,12 @@ class CrawlStore:
             source_type=source_type,
             content_hash=content_hash,
             record_path=relative_record,
-            error=None,
+            error=(
+                None
+                if record["text_available"]
+                else "; ".join(parsed.get("warnings", []))
+                or "No extractable text; original response preserved."
+            ),
         )
         return record
 
@@ -383,7 +419,8 @@ class CrawlStore:
                 for row in rows
             ),
             "depths_from_seeds": dict(Counter(str(row["depth"]) for row in rows)),
-            "coverage_note": "Reachable public HTML/PDF content only; failures and limits are "
+            "coverage_note": "Reachable public pages and documents, including Next.js data links; "
+            "extraction failures, scans and limits are "
             "explicit. Sitemap entries are separate seeds; depth is measured from each seed.",
         }
         write_json(self.output / "report.json", report)

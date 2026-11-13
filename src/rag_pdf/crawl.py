@@ -1,4 +1,4 @@
-"""Crawl approved USEK public HTML and PDFs, with a persistent recursive queue."""
+"""Crawl USEK public pages and documents, with a persistent recursive queue."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from rag_pdf.crawl_core import (
     utc_now,
     write_json,
 )
+from rag_pdf.crawl_formats import MIME_TYPES, document_type, extract_office
 
 
 def default_output():
@@ -102,6 +103,7 @@ def make_spider():
                     b"application/x-gzip",
                     b"application/octet-stream",
                 }
+                or content_type.decode("ascii", "replace") in MIME_TYPES
             ):
                 request.meta["skipped_content_type"] = content_type.decode("ascii", "replace")
                 raise StopDownload(fail=False)
@@ -175,12 +177,28 @@ def make_spider():
 
         def parse_content(self, response, task):
             content_type = response.headers.get(b"Content-Type", b"").lower()
-            if b"%PDF-" in response.body[:1024] or b"application/pdf" in content_type:
-                source_type = "pdf"
-                parsed, snapshot = extract_pdf(response.body, response.url), None
-            elif b"html" in content_type or response.body.lstrip().lower().startswith(
+            disposition = response.headers.get(b"Content-Disposition", b"")
+            kind = document_type(
+                response.url,
+                content_type.decode("ascii", "replace"),
+                disposition.decode("utf-8", "replace"),
+                response.body,
+            )
+            is_html = b"html" in content_type or response.body.lstrip().lower().startswith(
                 (b"<!doctype html", b"<html")
-            ):
+            )
+            if kind == "pdf" and not is_html:
+                source_type = "pdf"
+                try:
+                    parsed = extract_pdf(response.body, response.url)
+                except Exception as exc:
+                    parsed = {
+                        "text": "",
+                        "text_available": False,
+                        "warnings": [f"PDF extraction failed: {exc}; original saved."],
+                    }
+                snapshot = None
+            elif is_html:
                 source_type = "html"
                 parsed, snapshot = extract_html(response.text, response.url)
                 if parsed.get("restricted"):
@@ -192,13 +210,16 @@ def make_spider():
                         error="Login page (password form).",
                     )
                     return
+            elif kind:
+                source_type = kind
+                parsed, snapshot = extract_office(response.body, kind, response.url), None
             else:
                 self.store.finish(
                     task["url"],
                     "skipped",
                     final_url=response.url,
                     http_status=response.status,
-                    error="Not an HTML page or PDF.",
+                    error="Unsupported content type.",
                 )
                 return
             self.store.save_document(
@@ -300,7 +321,7 @@ def argument_parser():
         "--start-url",
         action="append",
         dest="start_urls",
-        help="Repeat for more seeds. Default: USEK English homepage.",
+        help="Repeat for more seeds. Default: current USEK homepage.",
     )
     parser.add_argument("--output", type=Path, help="Dataset directory; reuse to resume.")
     parser.add_argument(
@@ -326,7 +347,7 @@ def argument_parser():
         "--allowed-host",
         action="append",
         dest="allowed_hosts",
-        help="Exact allowlist; repeat. Default: usek.edu.lb and www.usek.edu.lb.",
+        help="Exact allowlist; repeat. Default: USEK and its linked Azure document storage.",
     )
     parser.add_argument(
         "--include-subdomains",
