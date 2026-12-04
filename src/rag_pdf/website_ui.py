@@ -9,21 +9,24 @@ from pathlib import Path
 
 import streamlit as st
 
-from rag_pdf.catalog import DATABASES, EMBEDDING_MODELS, LLM_MODELS
+from rag_pdf.catalog import DATABASES, EMBEDDING_MODELS
+from rag_pdf.chat_text_ui import render_chat_markdown
 from rag_pdf.config import ChunkConfig, Settings
-from rag_pdf.embeddings import LocalEmbeddingModel
-from rag_pdf.llm import WEBSITE_RULES, GroqLanguageModel
+from rag_pdf.inference_runtime import shared_embedder, shared_reranker
+from rag_pdf.llm import WEBSITE_RULES, create_language_model
+from rag_pdf.llm_ui import render_answer_model, render_answer_selector
 from rag_pdf.models import ChatTurn
 from rag_pdf.presentation import active_presentation, load_prepared_website
-from rag_pdf.reranking import LocalReranker
+from rag_pdf.reranking import DEFAULT_RERANKER
 from rag_pdf.service import ChatRepository, answer_question, library_id
 from rag_pdf.vector_store import create_store
+from rag_pdf.voice_ui import chat_speech, render_chat_input, render_listen
 from rag_pdf.website import index_website, load_crawl_dataset, official_source_url
 
 
 @st.cache_resource(show_spinner=False, max_entries=1)
 def get_website_embedder(name, device, batch_size):
-    return LocalEmbeddingModel(name, device, batch_size)
+    return shared_embedder(name, device, batch_size)
 
 
 @st.cache_resource(show_spinner=False)
@@ -32,21 +35,23 @@ def get_website_store(backend, root):
 
 
 @st.cache_resource(show_spinner=False, max_entries=4)
-def get_website_llm(api_key, name, policy):
+def get_website_llm(
+    api_key, name, policy, provider="groq", base_url="http://127.0.0.1:11434", context_tokens=12288
+):
     """Include trusted policy in the cache key so rule updates replace old instances."""
-    return GroqLanguageModel(api_key, name)
+    return create_language_model(provider, name, api_key, base_url, context_tokens)
 
 
 @st.cache_resource(show_spinner=False, max_entries=1)
 def get_presentation_runtime(path, manifest_stamp, device, batch_size):
     prepared = load_prepared_website(path)
-    embedder = LocalEmbeddingModel(
+    embedder = shared_embedder(
         prepared.manifest["embedding_model"], device, batch_size, local_files_only=True
     )
     # Pay model/CUDA startup and index loading once, before accepting the first question.
     vector = embedder.embed_queries(["How do I register at USEK?"])[0]
     hits = prepared.store.search(prepared.index.index_id, vector, 1)
-    reranker = LocalReranker(device=device, local_files_only=True)
+    reranker = shared_reranker(DEFAULT_RERANKER, device)
     reranker.rank("How do I register at USEK?", hits)
     return prepared, embedder, reranker
 
@@ -69,22 +74,14 @@ def render_website_sources(sources):
             st.text(source["text"])
 
 
-def render_presentation(settings, key, active):
+def render_presentation(settings, selection, active, speech):
     with st.sidebar:
         package_path = st.text_input(
             "Prepared presentation package",
             str(active or settings.usek_package),
         )
-        names = list(dict.fromkeys([*LLM_MODELS, settings.groq_model]))
-        answer_name = st.selectbox(
-            "Answer model",
-            names,
-            index=names.index(settings.groq_model),
-            format_func=lambda name: LLM_MODELS.get(name, name),
-            key="prepared_answer_model",
-        )
         top_k = st.slider("Top K", 2, 12, 8, key="prepared_top_k")
-        st.caption("The saved search index is ready. Answers use Groq and require internet.")
+        st.caption("The saved search index is ready.")
     try:
         path = Path(package_path).expanduser().resolve()
         stamp = (path / "manifest.json").stat().st_mtime_ns
@@ -141,25 +138,33 @@ def render_presentation(settings, key, active):
     if st.button("Clear website conversation", disabled=not messages):
         repository.save(chat_key, [])
         st.rerun()
-    for message in messages:
+    for turn, message in enumerate(messages):
         with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+            render_chat_markdown(message["content"], turn, role=message["role"])
             render_website_sources(message.get("sources", []))
-    if not key:
-        st.info("Set GROQ_API_KEY in .env to generate answers from the prepared sources.")
-    question = st.chat_input(
+            render_answer_model(message)
+            if message["role"] == "assistant":
+                render_listen(message["content"], speech, section="usek", scope=chat_key, turn=turn)
+    new_turn = st.container()
+    question = render_chat_input(
         "Ask about USEK, or follow up on an earlier answer",
-        disabled=not key,
         key="prepared_question",
+        scope=chat_key,
+        ready=selection.ready,
+        speech=speech,
     )
     if question:
         history = [ChatTurn(message["role"], message["content"]) for message in messages]
         messages.append({"role": "user", "content": question})
         repository.save(chat_key, messages)
-        with st.chat_message("user"):
-            st.markdown(question)
+        with new_turn, st.chat_message("user"):
+            render_chat_markdown(question, len(messages) - 1, role="user")
         try:
-            with st.chat_message("assistant"), st.spinner("Searching saved USEK sources..."):
+            with (
+                new_turn,
+                st.chat_message("assistant"),
+                st.spinner("Searching saved USEK sources..."),
+            ):
                 started = time.perf_counter()
                 result = answer_question(
                     index_ids=[index.index_id],
@@ -169,31 +174,47 @@ def render_presentation(settings, key, active):
                     top_k=top_k,
                     embedder=embedder,
                     store=prepared.store,
-                    language_model=get_website_llm(key, answer_name, WEBSITE_RULES),
+                    language_model=get_website_llm(
+                        selection.api_key,
+                        selection.model,
+                        WEBSITE_RULES,
+                        selection.provider,
+                        selection.base_url,
+                        selection.context_tokens,
+                    ),
                     visualization="off",
                     document_diversity=False,
                     planning_filenames=["USEK university website and linked public PDFs"],
                     reranker=reranker,
                 )
                 sources = [asdict(source) for source in result.sources]
-                st.markdown(result.text)
+                render_chat_markdown(result.text, len(messages))
                 render_website_sources(sources)
-                st.caption(f"Answered in {time.perf_counter() - started:.1f} seconds")
+                st.caption(
+                    f"Answered in {time.perf_counter() - started:.1f} seconds · {selection.label}"
+                )
+                render_listen(
+                    result.text, speech, section="usek", scope=chat_key, turn=len(messages)
+                )
                 messages.append(
                     {
                         "role": "assistant",
                         "content": result.text,
                         "sources": sources,
                         "standalone_question": result.standalone_question,
+                        "provider": selection.provider,
+                        "model": selection.model,
                     }
                 )
                 repository.save(chat_key, messages)
         except Exception as exc:
-            st.error(f"Could not answer: {exc}")
+            with new_turn:
+                st.error(f"Could not answer: {exc}")
 
 
 def render_website():
     settings = Settings.from_env()
+    speech = chat_speech(settings)
     key = settings.groq_api_key
     if not key:
         with suppress(FileNotFoundError, KeyError):
@@ -201,20 +222,23 @@ def render_website():
     st.title("USEK Chatbot")
     st.caption("Ask about registration, admissions, financial aid, and other saved USEK sources.")
     if settings.usek_prepared_dir:
-        active = (settings.usek_package if (settings.usek_package / "manifest.json").is_file()
-                  else None)
+        active = (
+            settings.usek_package if (settings.usek_package / "manifest.json").is_file() else None
+        )
     else:
         active = active_presentation(settings.data_dir, crawl_dir=settings.usek_crawl_dir)
+    with st.sidebar:
+        selection = render_answer_selector(settings, "usek", api_key=key)
     configure_sources = st.sidebar.checkbox(
-        "Configure USEK sources", value=active is None, key="usek_configure_sources",
+        "Configure USEK sources",
+        value=active is None,
+        key="usek_configure_sources",
     )
     if not configure_sources:
-        render_presentation(settings, key, active)
+        render_presentation(settings, selection, active, speech)
         return
     with st.sidebar:
-        crawl_path = st.text_input(
-            "Crawl directory or documents.jsonl", str(settings.usek_source)
-        )
+        crawl_path = st.text_input("Crawl directory or documents.jsonl", str(settings.usek_source))
         limit = st.number_input("Sources to load (0 = all)", min_value=0, value=0, step=20)
         clean_html = st.checkbox("Clean saved webpage HTML again", value=True)
         input_signature = (crawl_path, limit, clean_html)
@@ -240,23 +264,12 @@ def render_website():
             format_func=EMBEDDING_MODELS.get,
             key="website_embedding",
         )
-        answer_names = list(dict.fromkeys([*LLM_MODELS, settings.groq_model]))
-        answer_name = st.selectbox(
-            "Answer model",
-            answer_names,
-            index=answer_names.index(settings.groq_model),
-            format_func=lambda name: LLM_MODELS.get(name, name),
-            key="website_answer_model",
-        )
         size = st.slider("Chunk size (tokens)", 64, 480, 256, step=8, key="website_chunks")
         overlap = st.selectbox(
             "Chunk overlap", [15, 30], format_func=lambda n: f"{n}%", key="website_overlap"
         )
         top_k = st.slider("Top K", 2, 12, 8, key="website_top_k")
-        st.caption(
-            "BGE-M3 and Qwen3 support multilingual retrieval. Indexing is local; "
-            "a Groq key is needed only for answers."
-        )
+        st.caption("BGE-M3 and Qwen3 support multilingual retrieval. Indexing runs locally.")
     saved = st.session_state.get("website_dataset")
     if not saved or saved[0] != input_signature:
         st.info(
@@ -356,33 +369,40 @@ def render_website():
             if st.button("Clear website conversation", disabled=not messages):
                 repository.save(chat_key, [])
                 st.rerun()
-            for message in messages:
+            for turn, message in enumerate(messages):
                 with st.chat_message(message["role"]):
-                    st.markdown(message["content"])
+                    render_chat_markdown(message["content"], turn, role=message["role"])
                     render_website_sources(message.get("sources", []))
+                    render_answer_model(message)
+                    if message["role"] == "assistant":
+                        render_listen(
+                            message["content"], speech, section="usek", scope=chat_key, turn=turn
+                        )
         else:
             st.info(
                 "Build the website index to begin. Rebuild after changing the loaded sources "
                 "or indexing settings."
             )
-        if not key:
-            st.info(
-                "Set GROQ_API_KEY in .env to generate answers. "
-                "Loading and indexing work without it."
-            )
-        question = st.chat_input(
+        new_turn = st.container()
+        question = render_chat_input(
             "Ask about USEK, or follow up on an earlier answer",
-            disabled=not (ready and key),
             key="website_question",
+            scope=chat_key,
+            ready=ready and selection.ready,
+            speech=speech,
         )
         if question:
             history = [ChatTurn(m["role"], m["content"]) for m in messages]
             messages.append({"role": "user", "content": question})
             repository.save(chat_key, messages)
-            with st.chat_message("user"):
-                st.markdown(question)
+            with new_turn, st.chat_message("user"):
+                render_chat_markdown(question, len(messages) - 1, role="user")
             try:
-                with st.chat_message("assistant"), st.spinner("Searching saved USEK sources..."):
+                with (
+                    new_turn,
+                    st.chat_message("assistant"),
+                    st.spinner("Searching saved USEK sources..."),
+                ):
                     started = time.perf_counter()
                     result = answer_question(
                         index_ids=[prepared[1].index_id],
@@ -394,23 +414,39 @@ def render_website():
                             embedding_name, settings.embedding_device, settings.embedding_batch_size
                         ),
                         store=get_website_store(backend, index_root),
-                        language_model=get_website_llm(key, answer_name, WEBSITE_RULES),
+                        language_model=get_website_llm(
+                            selection.api_key,
+                            selection.model,
+                            WEBSITE_RULES,
+                            selection.provider,
+                            selection.base_url,
+                            selection.context_tokens,
+                        ),
                         visualization="off",
                         document_diversity=False,
                         planning_filenames=["USEK university website and linked public PDFs"],
                     )
                     sources = [asdict(source) for source in result.sources]
-                    st.markdown(result.text)
+                    render_chat_markdown(result.text, len(messages))
                     render_website_sources(sources)
-                    st.caption(f"Answered in {time.perf_counter() - started:.1f} seconds")
+                    st.caption(
+                        f"Answered in {time.perf_counter() - started:.1f} seconds "
+                        f"· {selection.label}"
+                    )
+                    render_listen(
+                        result.text, speech, section="usek", scope=chat_key, turn=len(messages)
+                    )
                     messages.append(
                         {
                             "role": "assistant",
                             "content": result.text,
                             "sources": sources,
                             "standalone_question": result.standalone_question,
+                            "provider": selection.provider,
+                            "model": selection.model,
                         }
                     )
                     repository.save(chat_key, messages)
             except Exception as exc:
-                st.error(f"Could not answer: {exc}")
+                with new_turn:
+                    st.error(f"Could not answer: {exc}")

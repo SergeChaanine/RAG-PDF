@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 dependencies = [
     "chromadb>=1.1,<2",
     "groq>=0.33,<1",
+    "requests>=2.32,<3",
     "langchain-text-splitters>=1.0,<2",
     "langdetect>=1.0.9,<2",
     "pymupdf>=1.26,<2",
@@ -28,6 +29,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+voice = ["piper-tts>=1.8,<2"]
 gazette = [
     "requests>=2.32,<3",
     "lxml>=5,<7",

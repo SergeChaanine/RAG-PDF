@@ -9,21 +9,24 @@ from pathlib import Path
 
 import streamlit as st
 
-from rag_pdf.catalog import DATABASES, EMBEDDING_MODELS, LLM_MODELS, PIPELINE_VERSION
+from rag_pdf.catalog import DATABASES, EMBEDDING_MODELS, PIPELINE_VERSION
+from rag_pdf.chat_text_ui import render_chat_markdown
 from rag_pdf.config import ChunkConfig, Settings
 from rag_pdf.document_processing import extract_document
-from rag_pdf.embeddings import LocalEmbeddingModel
-from rag_pdf.llm import GroqLanguageModel
+from rag_pdf.inference_runtime import shared_embedder
+from rag_pdf.llm import create_language_model
+from rag_pdf.llm_ui import render_answer_model, render_answer_selector
 from rag_pdf.models import ChatTurn
 from rag_pdf.pdf_processing import document_hash
 from rag_pdf.service import ChatRepository, answer_question, index_document, library_id
 from rag_pdf.vector_store import create_store
 from rag_pdf.visuals import VISUALIZATION_MODES, distribution_spec, summary_metrics
+from rag_pdf.voice_ui import chat_speech, render_chat_input, render_listen
 
 
 @st.cache_resource(show_spinner=False, max_entries=1)
 def get_embedder(model_name, device, batch_size):
-    return LocalEmbeddingModel(model_name, device, batch_size)
+    return shared_embedder(model_name, device, batch_size)
 
 
 @st.cache_resource(show_spinner=False)
@@ -32,8 +35,10 @@ def get_store(backend, path):
 
 
 @st.cache_resource(show_spinner=False, max_entries=4)
-def get_language_model(api_key, model):
-    return GroqLanguageModel(api_key, model)
+def get_language_model(
+    api_key, model, provider="groq", base_url="http://127.0.0.1:11434", context_tokens=12288
+):
+    return create_language_model(provider, model, api_key, base_url, context_tokens)
 
 
 @st.cache_data(show_spinner=False, max_entries=32)
@@ -107,6 +112,7 @@ def _remember_uploads():
 
 def render_documents():
     settings = Settings.from_env()
+    speech = chat_speech(settings)
     groq_key = settings.groq_api_key
     if not groq_key:
         with suppress(FileNotFoundError, KeyError):
@@ -161,14 +167,8 @@ def render_documents():
             "(BGE-M3 or Qwen3). Reprocess after changing it. Scanned/image-only PDFs need OCR "
             "and are not currently read."
         )
-        llm_choices = list(dict.fromkeys([*LLM_MODELS, settings.groq_model]))
-        answer_model = st.selectbox(
-            "Answer model",
-            llm_choices,
-            index=llm_choices.index(options.get("answer_model", settings.groq_model)),
-            key="document_answer_model",
-            format_func=lambda name: LLM_MODELS.get(name, name),
-        )
+        selection = render_answer_selector(settings, "document", api_key=groq_key, show_tools=True)
+        answer_model = selection.model
         visualization = st.selectbox(
             "Statistical figures",
             list(VISUALIZATION_MODES),
@@ -211,12 +211,6 @@ def render_documents():
         st.caption(
             f"Requested overlap: {config.overlap_tokens} tokens. Tables overlap by whole rows."
         )
-        if not groq_key:
-            st.info(
-                "Set GROQ_API_KEY in .env to generate answers. "
-                "Document processing works without it."
-            )
-
         files = {}
         for file in saved_uploads:
             files.setdefault(document_hash(file.getvalue()), file)
@@ -295,6 +289,7 @@ def render_documents():
                     )
 
     with chat_tab:
+        chat_key = ""
         active_failures = prepared.get("failures", []) if matches else []
         if active_failures:
             st.warning(
@@ -321,16 +316,22 @@ def render_documents():
                 "History is saved locally for this document set, including after a restart. "
                 "Upload the same files and process them to reopen it."
             )
-            for message in messages:
+            for turn, message in enumerate(messages):
                 with st.chat_message(message["role"]):
-                    st.markdown(message["content"])
+                    render_chat_markdown(message["content"], turn, role=message["role"])
                     render_sources(message.get("sources", []))
                     render_charts(message.get("charts", []))
+                    render_answer_model(message)
                     searched_question = message.get("standalone_question", "")
                     if searched_question and not searched_question.startswith("CLARIFY:"):
                         st.caption(f"Searched for: {message['standalone_question']}")
                     if "elapsed_seconds" in message:
                         st.caption(f"Answered in {message['elapsed_seconds']:.1f} seconds")
+                    if message["role"] == "assistant":
+                        render_listen(
+                            message["content"], speech, section="document",
+                            scope=chat_key, turn=turn,
+                        )
         else:
             messages = []
             st.info(
@@ -340,16 +341,19 @@ def render_documents():
 
         # Reserve space above the inline input for the turn generated on this run.
         new_turn = st.container()
-        question = st.chat_input(
+        question = render_chat_input(
             "Ask about your documents, or follow up on an earlier answer",
-            disabled=not (ready and groq_key),
+            key="document_question",
+            scope=chat_key,
+            ready=ready and selection.ready,
+            speech=speech,
         )
         if question:
             history = [ChatTurn(m["role"], m["content"]) for m in messages]
             messages.append({"role": "user", "content": question})
             repository.save(chat_key, messages)
             with new_turn, st.chat_message("user"):
-                st.markdown(question)
+                render_chat_markdown(question, len(messages) - 1, role="user")
             try:
                 with (
                     new_turn,
@@ -357,7 +361,13 @@ def render_documents():
                     st.spinner("Searching your library..."),
                 ):
                     started = time.perf_counter()
-                    language_model = get_language_model(groq_key, answer_model)
+                    language_model = get_language_model(
+                        selection.api_key,
+                        answer_model,
+                        selection.provider,
+                        selection.base_url,
+                        selection.context_tokens,
+                    )
                     response = answer_question(
                         index_ids=[s.index_id for s in summaries],
                         documents=documents,
@@ -375,12 +385,16 @@ def render_documents():
                     )
                     sources = [asdict(source) for source in response.sources]
                     elapsed = time.perf_counter() - started
-                    st.markdown(response.text)
+                    render_chat_markdown(response.text, len(messages))
                     render_sources(sources)
                     render_charts(response.charts)
                     if response.standalone_question:
                         st.caption(f"Searched for: {response.standalone_question}")
-                    st.caption(f"Answered in {elapsed:.1f} seconds")
+                    st.caption(f"Answered in {elapsed:.1f} seconds · {selection.label}")
+                    render_listen(
+                        response.text, speech, section="document",
+                        scope=chat_key, turn=len(messages),
+                    )
                     messages.append(
                         {
                             "role": "assistant",
@@ -389,6 +403,7 @@ def render_documents():
                             "charts": list(response.charts),
                             "standalone_question": response.standalone_question,
                             "model": answer_model,
+                            "provider": selection.provider,
                             "elapsed_seconds": elapsed,
                         }
                     )

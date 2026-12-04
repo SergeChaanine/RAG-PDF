@@ -64,6 +64,12 @@ class Settings:
     data_dir: Path = field(default_factory=default_data_dir)
     usek_crawl_dir: Path | None = None
     usek_prepared_dir: Path | None = None
+    llm_provider: str = "groq"
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "gemma3:4b"
+    ollama_context_tokens: int = 12288
+    azure_speech_key: str = field(default="", repr=False)
+    azure_speech_region: str = ""
 
     @property
     def usek_source(self) -> Path:
@@ -86,7 +92,13 @@ class Settings:
             else default_data_dir()
         )
         return cls(
+            llm_provider=os.getenv("LLM_PROVIDER", "groq").strip().lower(),
+            ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip(),
+            ollama_model=os.getenv("OLLAMA_MODEL", "gemma3:4b").strip(),
+            ollama_context_tokens=int(os.getenv("OLLAMA_CONTEXT_TOKENS", "12288")),
             groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
+            azure_speech_key=os.getenv("AZURE_SPEECH_KEY", "").strip(),
+            azure_speech_region=os.getenv("AZURE_SPEECH_REGION", "").strip().lower(),
             groq_model=os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip(),
             embedding_model=os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3").strip(),
             embedding_device=os.getenv("EMBEDDING_DEVICE", "auto").strip(),

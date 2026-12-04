@@ -2,7 +2,7 @@
 
 Ask grounded, conversational questions across PDFs, Word `.docx`, Excel `.xlsx`, and
 PowerPoint `.pptx` documents. Native text, tables, worksheet values, and PowerPoint chart
-series are indexed locally; Groq generates answers with numbered citations identifying
+series are indexed locally; Groq or a local Ollama model generates answers with citations identifying
 the filename and source location.
 
 ## Start
@@ -15,8 +15,76 @@ python -m streamlit run app.py
 python -m streamlit run app.py --server.fileWatcherType none
 ```
 
-Set `GROQ_API_KEY` in `.env`. Existing installations only need the dependency update
-and a Streamlit restart. For development, install `requirements-dev.txt` too.
+For Groq, set `GROQ_API_KEY` in `.env`. Local Ollama answers do not need an API key.
+Existing installations only need the dependency update and a Streamlit restart.
+For development, install `requirements-dev.txt` too.
+
+## Choose Groq or a local Ollama model
+
+Each section (**Custom RAG**, **USEK Website**, and **Lebanon Gazette**) has an
+**Answer provider** selector and an **Answer model** selector in its sidebar.
+Choose **Ollama (local)** to list models installed in your running Ollama service,
+or **Groq (cloud)** to use the existing hosted models. **Refresh local models**
+updates the list after installations or removals. Each section remembers its own
+provider and the last model selected for each provider while you move between sections
+in the same session. Changing an answer model does not require rebuilding an index.
+
+Local mode uses the selected model for bilingual retrieval-query preparation,
+conversation follow-ups, and evidence-based answers. It never falls back to Groq.
+Groq requires internet and a key; Ollama requires the local service and an installed
+chat model. Both providers retain citations, source links, answer-language checks,
+and validated table calculations. Calculator/chart tools are available only when
+the selected model advertises tool support; other models can return cited answers
+and tables. The sidebar identifies this limitation for document chat.
+
+Optional `.env` defaults (these do not move any model files):
+
+```dotenv
+LLM_PROVIDER=groq
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=gemma3:4b
+OLLAMA_CONTEXT_TOKENS=12288
+```
+
+Ollama generation requests GPU acceleration. Its scheduler manages placement based
+on available memory; the embeddings and reranker also use GPU memory. Local context size can be selected separately in each section. Larger context
+settings require more memory. Oversized requests report an error instead of silently
+truncating evidence. The same embedding weights are shared across sections to avoid duplicate GPU allocations.
+Reduce Top K/evidence pages or increase Local context size if
+needed. Thinking models can take longer; a reasoning-only response gets one bounded
+retry, then a clear error if it still cannot finish. A specific CUDA runner startup
+failure also gets one retry with the same model; unused embedding workspace is
+released before inference to leave GPU memory available. Generated answers record their
+provider and model alongside conversation history.
+
+The adapter follows Ollama's native [chat API](https://docs.ollama.com/api/chat),
+[installed-model listing](https://docs.ollama.com/api/tags), and
+[tool calling](https://docs.ollama.com/capabilities/tool-calling) contracts.
+
+## Voice questions and answer playback
+
+Use **Ask by voice** in Lebanon Gazette, USEK Website, or Document RAG. Record up to
+one minute, select **Transcribe**, correct any names or numbers, and select
+**Send question**. The transcript uses the current chat, filters, and retrieval
+settings. Select **Listen** under any assistant answer to hear it in English or
+Arabic. The answer and its citations remain visible.
+
+**Listen** uses Piper on your CPU. From the project directory, run these commands
+once to prepare the English and Jordanian Arabic voices.
+
+```powershell
+python -m pip install "piper-tts>=1.8,<2"
+python scripts/prepare_piper.py
+```
+
+The voices live in the app's data directory. Piper playback works offline with
+either answer provider.
+
+With `GROQ_API_KEY` set in `.env`, **Transcribe** sends the recording to Groq
+Whisper and requires internet. For optional Azure Speech playback with a Lebanese
+Arabic voice, set `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` in `.env` and restart
+Streamlit. That sends the answer selected for playback to Azure Speech.
+Recordings and generated audio are kept out of the saved chat history.
 
 ## Lebanon Official Gazette chatbot (2024–2026)
 
@@ -85,7 +153,8 @@ to return to the original file-upload RAG, or on to search the saved university 
 Both modes are available from either entry point. Uploaded files, processing settings,
 and the processed library are retained while switching within the same session.
 Use **Configure USEK sources** in the university mode for interactive loading/indexing.
-The check and indexing do not call Groq; answers require internet and your existing `.env` key. Webpage sources activate additional system rules
+The check and indexing do not call an answer model. Answers use the selected provider:
+Groq needs internet and a key; Ollama uses the running local service. Webpage sources activate additional system rules
 for prompt injection, unsupported facts, deadlines, personal data, and account actions.
 Downloaded content and indexes stay outside Git. See [the complete USEK workflow](docs/USEK_WEBSITE.md)
 for a subset smoke test, the repository crawler, limitations, and presentation validation.

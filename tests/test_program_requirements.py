@@ -187,7 +187,8 @@ def test_both_requirements_reach_answer_context_and_conflict_rule_without_reembe
     assert len(result.sources) == 2 and "146" in result.text and "183" in result.text
 
 
-def test_updated_website_policy_replaces_a_cached_answer_model(monkeypatch):
+@pytest.mark.parametrize("provider", ["groq", "ollama"])
+def test_updated_website_policy_replaces_a_cached_answer_model(monkeypatch, provider):
     from rag_pdf import website_ui
 
     created = []
@@ -198,12 +199,22 @@ def test_updated_website_policy_replaces_a_cached_answer_model(monkeypatch):
         return model
 
     website_ui.get_website_llm.clear()
-    monkeypatch.setattr(website_ui, "GroqLanguageModel", make_model)
+    monkeypatch.setattr(website_ui, "create_language_model", make_model)
     try:
-        first = website_ui.get_website_llm("test-key", "test-model", "original rules")
-        assert website_ui.get_website_llm("test-key", "test-model", "original rules") is first
-        updated = website_ui.get_website_llm("test-key", "test-model", "updated conflict rules")
+        first = website_ui.get_website_llm("test-key", "test-model", "original rules", provider)
+        assert (
+            website_ui.get_website_llm("test-key", "test-model", "original rules", provider)
+            is first
+        )
+        updated = website_ui.get_website_llm(
+            "test-key", "test-model", "updated conflict rules", provider
+        )
         assert updated is not first
         assert len(created) == 2
+        other_provider = "ollama" if provider == "groq" else "groq"
+        switched = website_ui.get_website_llm(
+            "test-key", "test-model", "updated conflict rules", other_provider
+        )
+        assert switched is not updated
     finally:
         website_ui.get_website_llm.clear()

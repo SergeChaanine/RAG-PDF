@@ -638,7 +638,7 @@ class GazetteChat:
         self._vectors = lru_cache(maxsize=128)(lambda queries: self.embedder.embed_queries(queries))
 
     def answer(self, question, history=(), *, top_k=8, issue=None, year=None):
-        from rag_pdf.llm import _text_language
+        from rag_pdf.llm import _question_language
 
         if not question.strip() or len(question) > 4000:
             raise ValueError("Enter a question between 1 and 4,000 characters.")
@@ -671,7 +671,7 @@ class GazetteChat:
         if year is not None and explicit_years and explicit_years != {year}:
             clarification = (
                 "غيّر مرشح السنة ليطابق سنة النشر المطلوبة، أو اختر جميع السنوات."
-                if _text_language(question) == "Arabic" else
+                if _question_language(question) == "Arabic" else
                 "Change the year filter to the requested publication year, or select all years."
             )
             return Answer(clarification, standalone)
@@ -688,7 +688,7 @@ class GazetteChat:
             if len(explicit) == 1:
                 issue = explicit.pop()
         not_found = (
-            GAZETTE_NOT_FOUND_AR if _text_language(question) == "Arabic" else GAZETTE_NOT_FOUND
+            GAZETTE_NOT_FOUND_AR if _question_language(question) == "Arabic" else GAZETTE_NOT_FOUND
         )
         years = None if year is None else ({year} if isinstance(year, int) else set(year))
         scoped = issue is not None or years is not None
@@ -712,7 +712,7 @@ class GazetteChat:
         }) > 1:
             clarification = (
                 "أي سنة نشر تقصد لهذا العدد؟ حدد السنة في السؤال أو في مرشح السنة."
-                if _text_language(question) == "Arabic" else
+                if _question_language(question) == "Arabic" else
                 "Which publication year do you mean for this issue? Specify it in the question "
                 "or select the year filter."
             )

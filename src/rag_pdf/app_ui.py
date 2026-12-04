@@ -2,6 +2,7 @@
 
 import streamlit as st
 
+from rag_pdf.chat_text_ui import render_chat_direction
 from rag_pdf.document_ui import render_documents
 from rag_pdf.gazette_ui import render_gazette
 from rag_pdf.website_ui import render_website
@@ -19,6 +20,7 @@ def _choose_gazette():
 
 def render_application(*, default_usek=False, default_gazette=False):
     st.set_page_config(page_title="Gazette, USEK and Document RAG", page_icon="📚", layout="wide")
+    render_chat_direction()
     usek = st.sidebar.toggle(
         "USEK Chatbot",
         value=default_usek,

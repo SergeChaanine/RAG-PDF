@@ -417,10 +417,10 @@ def answer_question(
     sources = expand_tables(sources, documents)
     sources = expand_website_sections(sources, documents)
     if not sources and any(document.source_url for document in documents):
-        from rag_pdf.llm import WEBSITE_NOT_FOUND, WEBSITE_NOT_FOUND_AR, _text_language
+        from rag_pdf.llm import WEBSITE_NOT_FOUND, WEBSITE_NOT_FOUND_AR, _question_language
 
         return Answer(
-            WEBSITE_NOT_FOUND_AR if _text_language(question) == "Arabic" else WEBSITE_NOT_FOUND,
+            WEBSITE_NOT_FOUND_AR if _question_language(question) == "Arabic" else WEBSITE_NOT_FOUND,
             standalone,
         )
     text = language_model.answer(

@@ -6,9 +6,8 @@ from urllib.parse import urlsplit
 
 import streamlit as st
 
-from rag_pdf.catalog import LLM_MODELS
+from rag_pdf.chat_text_ui import render_chat_markdown
 from rag_pdf.config import Settings
-from rag_pdf.embeddings import LocalEmbeddingModel
 from rag_pdf.gazette import (
     RERANKER_MODEL,
     GazetteChat,
@@ -16,10 +15,13 @@ from rag_pdf.gazette import (
     active_gazette,
     coverage_by_year,
 )
-from rag_pdf.llm import GAZETTE_RULES, GroqLanguageModel
+from rag_pdf.gazette_scans import saved_scan
+from rag_pdf.inference_runtime import shared_embedder, shared_reranker
+from rag_pdf.llm import GAZETTE_RULES, create_language_model
+from rag_pdf.llm_ui import render_answer_model, render_answer_selector
 from rag_pdf.models import ChatTurn
-from rag_pdf.reranking import LocalReranker
 from rag_pdf.service import ChatRepository
+from rag_pdf.voice_ui import chat_speech, render_chat_input, render_listen
 
 
 @st.cache_resource(show_spinner=False, max_entries=1)
@@ -28,17 +30,30 @@ def get_gazette_index(path, stamp):
 
 
 @st.cache_resource(show_spinner=False, max_entries=1)
-def get_gazette_chat(path, stamp, device, api_key, model_name, policy):
+def get_gazette_runtime(path, stamp, device):
     index = get_gazette_index(path, stamp)
-    embedder = LocalEmbeddingModel(
-        index.manifest["embedding_model"], device, 16, local_files_only=True
-    )
-    reranker = LocalReranker(
+    embedder = shared_embedder(index.manifest["embedding_model"], device, 16, local_files_only=True)
+    reranker = shared_reranker(
         index.manifest.get("reranker_model", RERANKER_MODEL),
         device=device,
-        local_files_only=True,
     )
-    language_model = GroqLanguageModel(api_key, model_name)
+    return index, embedder, reranker
+
+
+@st.cache_resource(show_spinner=False, max_entries=1)
+def get_gazette_chat(
+    path,
+    stamp,
+    device,
+    api_key,
+    model_name,
+    policy,
+    provider="groq",
+    base_url="http://127.0.0.1:11434",
+    context_tokens=12288,
+):
+    index, embedder, reranker = get_gazette_runtime(path, stamp, device)
+    language_model = create_language_model(provider, model_name, api_key, base_url, context_tokens)
     language_model.evidence_domain = "gazette"
     language_model.rate_limit_wait_seconds = 120
     return GazetteChat(index, embedder, language_model, reranker)
@@ -58,7 +73,7 @@ def safe_source_url(url):
         return False
 
 
-def render_sources(sources, index):
+def render_sources(sources, index, *, turn):
     if not sources:
         return
     with st.expander("Sources and OCR evidence"):
@@ -66,18 +81,37 @@ def render_sources(sources, index):
         for number, source in enumerate(sources, 1):
             st.markdown(f"**[Source {number}] {source['location']}**")
             page = by_id.get(source["document_id"], {})
+            scan = saved_scan(page)
+            historical = page.get("year") in {2024, 2025} and page.get("source_kind") == "local_ocr"
+            if scan and st.toggle(
+                "View saved scan", key=f"gazette_scan_{turn}_{number}_{source['document_id']}"
+            ):
+                try:
+                    st.image(scan.read_bytes(), caption=source["location"])
+                except OSError:
+                    st.caption("The saved scan could not be opened.")
             seen_urls = set()
             for label, url in [
                 (
-                    "Open source scan" if page.get("source_kind") == "local_ocr"
-                    else "Open saved OCR text", source.get("source_url", ""),
+                    "Open source scan"
+                    if page.get("source_kind") == "local_ocr"
+                    else "Open saved OCR text",
+                    source.get("source_url", ""),
                 ),
                 ("Open official scan", page.get("image_url", "")),
                 ("Open official issue index", page.get("official_url", "")),
             ]:
-                if safe_source_url(url) and url not in seen_urls:
-                    st.link_button(label, url)
-                    seen_urls.add(url)
+                if not safe_source_url(url) or url in seen_urls:
+                    continue
+                parts = urlsplit(url)
+                if historical and parts.hostname in {"pcm.gov.lb", "www.pcm.gov.lb"}:
+                    path = parts.path.lower()
+                    if path in {"", "/"} or path.startswith(("/archive/", "/arabic/")):
+                        continue
+                st.link_button(label, url)
+                seen_urls.add(url)
+            if historical and scan is None and not seen_urls:
+                st.caption("Original scan unavailable for this page. Saved OCR evidence follows.")
             st.text(source["text"])
 
 
@@ -149,7 +183,8 @@ def render_gazette():
                 st.caption(f"{published_year}: full website/issue completeness is unverified.")
     with st.sidebar:
         year = st.selectbox(
-            "Publication year", [None, *sorted(map(int, by_year))],
+            "Publication year",
+            [None, *sorted(map(int, by_year))],
             format_func=lambda value: "All indexed years" if value is None else str(value),
             key="gazette_year",
         )
@@ -163,52 +198,68 @@ def render_gazette():
             key=f"gazette_issue_{year or 'all'}",
         )
         top_k = st.slider("Evidence pages", 3, 12, 8, key="gazette_top_k")
-        names = list(dict.fromkeys([settings.groq_model, *LLM_MODELS]))
-        answer_model = st.selectbox(
-            "Gazette answer model",
-            names,
-            key="gazette_answer_model",
-            format_func=lambda name: LLM_MODELS.get(name, name),
-        )
-        st.caption("Search runs locally. Generating answers uses Groq and requires internet.")
+        selection = render_answer_selector(settings, "gazette")
+    speech = chat_speech(settings)
     repository = ChatRepository(settings.data_dir / "gazette_chat")
     key = f"gazette:{Path(active).name}:{year or 'all'}:{issue or 'all'}"
     messages = repository.load(key)
     if st.button("Clear gazette conversation", disabled=not messages):
         repository.save(key, [])
         st.rerun()
-    for message in messages:
+    for turn, message in enumerate(messages):
         with st.chat_message(message["role"]):
-            st.markdown(message["content"])
-            render_sources(message.get("sources", []), index)
-    if not settings.groq_api_key:
-        st.info("Set GROQ_API_KEY in .env to generate answers from the saved gazette text.")
-    question = st.chat_input(
+            render_chat_markdown(message["content"], turn, role=message["role"])
+            render_sources(message.get("sources", []), index, turn=turn)
+            render_answer_model(message)
+            if message["role"] == "assistant":
+                render_listen(message["content"], speech, section="gazette", scope=key, turn=turn)
+    new_turn = st.container()
+    question = render_chat_input(
         "Ask about the gazette; specify the year / اسأل عن الجريدة الرسمية وحدد السنة",
-        disabled=not settings.groq_api_key,
         key="gazette_question",
+        scope=key,
+        ready=selection.ready,
+        speech=speech,
     )
     if question:
         history = [ChatTurn(m["role"], m["content"]) for m in messages[-8:]]
         messages.append({"role": "user", "content": question})
         repository.save(key, messages)
-        with st.chat_message("user"):
-            st.markdown(question)
+        with new_turn, st.chat_message("user"):
+            render_chat_markdown(question, len(messages) - 1, role="user")
         try:
-            with st.chat_message("assistant"), st.spinner("Searching the saved gazette pages..."):
+            with (
+                new_turn,
+                st.chat_message("assistant"),
+                st.spinner("Searching the saved gazette pages..."),
+            ):
                 chat = get_gazette_chat(
                     str(active),
                     stamp,
                     settings.embedding_device,
-                    settings.groq_api_key,
-                    answer_model,
+                    selection.api_key,
+                    selection.model,
                     GAZETTE_RULES,
+                    selection.provider,
+                    selection.base_url,
+                    selection.context_tokens,
                 )
                 answer = chat.answer(question, history, top_k=top_k, issue=issue, year=year)
                 sources = [asdict(source) for source in answer.sources]
-                st.markdown(answer.text)
-                render_sources(sources, index)
-                messages.append({"role": "assistant", "content": answer.text, "sources": sources})
+                render_chat_markdown(answer.text, len(messages))
+                render_sources(sources, index, turn=len(messages))
+                st.caption(f"Answered with {selection.label}")
+                render_listen(answer.text, speech, section="gazette", scope=key, turn=len(messages))
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": answer.text,
+                        "sources": sources,
+                        "provider": selection.provider,
+                        "model": selection.model,
+                    }
+                )
                 repository.save(key, messages)
         except Exception as exc:
-            st.error(f"Could not answer the gazette question: {exc}")
+            with new_turn:
+                st.error(f"Could not answer the gazette question: {exc}")
