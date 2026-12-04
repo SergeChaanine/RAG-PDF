@@ -62,6 +62,26 @@ class Settings:
     embedding_device: str = "auto"
     embedding_batch_size: int = 64
     data_dir: Path = field(default_factory=default_data_dir)
+    usek_crawl_dir: Path | None = None
+    usek_prepared_dir: Path | None = None
+    llm_provider: str = "groq"
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "gemma3:4b"
+    ollama_context_tokens: int = 12288
+    azure_speech_key: str = field(default="", repr=False)
+    azure_speech_region: str = ""
+
+    @property
+    def usek_source(self) -> Path:
+        return self.usek_crawl_dir or self.data_dir / "usek" / "full"
+
+    @property
+    def usek_package(self) -> Path:
+        if self.usek_prepared_dir:
+            return self.usek_prepared_dir
+        if self.usek_crawl_dir:
+            return self.usek_crawl_dir.parent / "prepared"
+        return self.data_dir / "presentations" / "usek-full"
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -72,10 +92,26 @@ class Settings:
             else default_data_dir()
         )
         return cls(
+            llm_provider=os.getenv("LLM_PROVIDER", "groq").strip().lower(),
+            ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip(),
+            ollama_model=os.getenv("OLLAMA_MODEL", "gemma3:4b").strip(),
+            ollama_context_tokens=int(os.getenv("OLLAMA_CONTEXT_TOKENS", "12288")),
             groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
+            azure_speech_key=os.getenv("AZURE_SPEECH_KEY", "").strip(),
+            azure_speech_region=os.getenv("AZURE_SPEECH_REGION", "").strip().lower(),
             groq_model=os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip(),
             embedding_model=os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3").strip(),
             embedding_device=os.getenv("EMBEDDING_DEVICE", "auto").strip(),
             embedding_batch_size=int(os.getenv("EMBEDDING_BATCH_SIZE", "64")),
             data_dir=data_dir,
+            usek_crawl_dir=(
+                Path(os.path.expandvars(os.environ["USEK_CRAWL_DIR"])).expanduser()
+                if os.getenv("USEK_CRAWL_DIR", "").strip()
+                else None
+            ),
+            usek_prepared_dir=(
+                Path(os.path.expandvars(os.environ["USEK_PREPARED_DIR"])).expanduser()
+                if os.getenv("USEK_PREPARED_DIR", "").strip()
+                else None
+            ),
         )

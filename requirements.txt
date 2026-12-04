@@ -1,5 +1,6 @@
 chromadb>=1.1,<2
 groq>=0.33,<1
+requests>=2.32,<3
 langchain-text-splitters>=1.0,<2
 langdetect>=1.0.9,<2
 pymupdf>=1.26,<2
@@ -13,3 +14,4 @@ qdrant-client>=1.15,<2
 lancedb>=0.25,<1
 portalocker>=3,<4
 reportlab>=4,<5
+numpy>=1.26,<3

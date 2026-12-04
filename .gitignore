@@ -12,3 +12,11 @@ build/
 tmp/
 study_results/**/indexes/
 study_results/**/evidence/
+
+# Downloaded university content stays outside version control.
+crawl_data/
+usek_data/
+
+# Gazette source checkouts and generated search packages stay local.
+gazette_data/
+gazette_indexes/

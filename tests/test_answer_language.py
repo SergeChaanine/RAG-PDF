@@ -119,3 +119,45 @@ def test_arabic_question_about_english_evidence_returns_arabic():
     source = SearchResult("a", "The expansion was approved on 18 March 2025.", 2, 0, 1)
     model._client.chat.completions.create.return_value = response(AR_ANSWER)
     assert model.answer(AR_QUESTION, [source]) == AR_ANSWER
+
+
+@pytest.mark.parametrize(
+    "question,translated,expected",
+    [
+        (
+            "\u202bما هو Bachelor of Engineering in Computer and Communication Engineering؟\u202c",
+            "What is the Bachelor of Engineering in Computer and Communication Engineering?",
+            AR_ANSWER,
+        ),
+        (
+            "متى يبدأ التسجيل في برنامج Bachelor of Engineering "
+            "in Computer and Communication Engineering؟",
+            "When does registration open for the Bachelor of Engineering program?",
+            AR_ANSWER,
+        ),
+        (
+            "What is الثورة التكنولوجية الجديدة في مجال دراسات الهندسة والاتصالات؟",
+            "ما هي الثورة التكنولوجية الجديدة في مجال دراسات الهندسة والاتصالات؟",
+            EN_ANSWER,
+        ),
+    ],
+)
+def test_mixed_script_question_follows_its_question_phrase(question, translated, expected):
+    model = model_with_client()
+    source = SearchResult("a", "The expansion was approved on 18 March 2025.", 2, 0, 1)
+    create = model._client.chat.completions.create
+    create.side_effect = [response(translated), response(expected)]
+    assert model.retrieval_queries(question) == [question, translated]
+    assert model.answer(question, [source]) == expected
+
+
+def test_arabic_answer_can_preserve_a_long_english_program_name():
+    model = model_with_client()
+    program = "Bachelor of Engineering in Computer and Communication Engineering"
+    question = f"متى يبدأ التسجيل في برنامج {program}؟"
+    source = SearchResult("a", f"Registration for {program} begins on 15 January 2027.", 2, 0, 1)
+    expected = f"يبدأ التسجيل في برنامج {program} في 15 يناير 2027 [Source 1]."
+    create = model._client.chat.completions.create
+    create.return_value = response(expected)
+    assert model.answer(question, [source]) == expected
+    assert create.call_count == 1

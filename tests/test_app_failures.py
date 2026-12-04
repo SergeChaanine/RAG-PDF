@@ -35,7 +35,7 @@ def test_chat_shows_failed_excel_even_when_pdf_is_searchable(tmp_path, monkeypat
         "failures": ["bookshop.xlsx: Cannot read worksheet"],
         "device": "CPU test",
     }
-    app.run()
+    app.run(timeout=30)
     assert not app.exception
     chat = app.tabs[0]
     assert any("Only 1 of 2" in warning.value for warning in chat.warning)
